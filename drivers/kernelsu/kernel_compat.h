@@ -34,12 +34,28 @@
 static void *ksu_kvmalloc(size_t size, gfp_t flags)
 {
 	void *buf = kmalloc(size, flags);
-	if (!buf)
-		buf = vmalloc(size);
+	if (!buf) {
+		if (flags & __GFP_ZERO)
+			buf = vzalloc(size);
+		else
+			buf = vmalloc(size);
+	}
 
 	return buf;
 }
 #define kvmalloc ksu_kvmalloc
+
+static void *ksu_kvmalloc_array(size_t n, size_t size, gfp_t flags)
+{
+	size_t bytes;
+	if (check_mul_overflow(n, size, &bytes))
+		return NULL;
+
+	return kvmalloc(bytes, flags);
+}
+#define kvmalloc_array ksu_kvmalloc_array
+
+#define kvcalloc(n, size, flags) ({ kvmalloc_array(n, size, (flags) | __GFP_ZERO); })
 
 static void ksu_kvfree(const void *buf)
 {

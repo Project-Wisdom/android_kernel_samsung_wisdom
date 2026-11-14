@@ -14,6 +14,9 @@
 #ifndef __KSU_H_KALLSYMS_COMMON
 #define __KSU_H_KALLSYMS_COMMON
 
+#include <linux/module.h>
+#include <linux/sort.h>
+
 // kallsyms_lookup_name / sprint_symbol hacky AF symbol bruteforce
 // WARNING: use only when needed! brittle code!
 
@@ -362,11 +365,180 @@ static noinline uintptr_t kallsyms_lookup_retry(const char *name)
 	return kallsyms_lookup_hashed_name(name);
 
 found:;
-	char namebuf[KSYM_NAME_LEN];
+	char namebuf[KSYM_SYMBOL_LEN];
 	sprint_symbol_no_offset(namebuf, addr);
 	pr_info("%s: %s addr: 0x%lx \n", __func__, namebuf, addr);
 	return addr;
 }
+
+struct ksu_batch_symbol_request {
+	u64 hash;
+	u32 index;
+	u32 name_len;
+};
+
+struct ksu_batch_symbol_context {
+	const char *const *names;
+	unsigned long *addrs;
+	struct ksu_batch_symbol_request *requests;
+	u32 request_count;
+	u32 unresolved;
+	int resolved;
+};
+
+static int ksu_batch_symbol_request_cmp(const void *lhs, const void *rhs)
+{
+	const struct ksu_batch_symbol_request *a = lhs;
+	const struct ksu_batch_symbol_request *b = rhs;
+
+	if (a->hash < b->hash)
+		return -1;
+	if (a->hash > b->hash)
+		return 1;
+	if (a->index < b->index)
+		return -1;
+	if (a->index > b->index)
+		return 1;
+	return 0;
+}
+
+static u32 ksu_batch_symbol_lower_bound(
+		const struct ksu_batch_symbol_request *requests, u32 count, u64 hash)
+{
+	u32 low = 0;
+	u32 high = count;
+
+	while (low < high) {
+		u32 mid = low + (high - low) / 2;
+
+		if (requests[mid].hash < hash)
+			low = mid + 1;
+		else
+			high = mid;
+	}
+
+	return low;
+}
+
+static size_t ksu_kallsyms_normalized_name_len(const char *name)
+{
+	const char *suffix = strchr(name, '$');
+
+	if (!suffix)
+		suffix = strstr(name, ".llvm.");
+
+	return suffix ? (size_t)(suffix - name) : strlen(name);
+}
+
+static int ksu_batch_kallsyms_cb(void *data, const char *name,
+				 struct module *module, unsigned long addr)
+{
+	struct ksu_batch_symbol_context *ctx = data;
+	struct ksu_batch_symbol_request *request;
+	size_t name_len;
+	u64 hash;
+	u32 i;
+
+	/* kallsyms_on_each_symbol() also visits modules on 4.4. */
+	if (module)
+		return 1;
+	if (!addr)
+		return 0;
+
+	name_len = ksu_kallsyms_normalized_name_len(name);
+	hash = chibihash64((void *)name, (ptrdiff_t)name_len, 0ULL);
+	i = ksu_batch_symbol_lower_bound(ctx->requests,
+					 ctx->request_count, hash);
+
+	for (; i < ctx->request_count; i++) {
+		u32 index;
+
+		request = &ctx->requests[i];
+		if (request->hash != hash)
+			break;
+		if (request->name_len != name_len)
+			continue;
+
+		index = request->index;
+		if (ctx->addrs[index] ||
+		    memcmp(ctx->names[index], name, name_len))
+			continue;
+
+		ctx->addrs[index] = addr;
+		ctx->resolved++;
+		ctx->unresolved--;
+	}
+
+	/* Stop at the first match for every request, before module symbols. */
+	return !ctx->unresolved;
+}
+
+static int kallsyms_lookup_batched(const char *const *names,
+				   unsigned long *addrs, u32 count)
+{
+	struct ksu_batch_symbol_context ctx;
+	struct ksu_batch_symbol_request *requests;
+	u32 request_count = 0;
+	u32 i;
+	int ret;
+
+	if (!names || !addrs)
+		return -EINVAL;
+
+	memset(addrs, 0, sizeof(*addrs) * count);
+	requests = kvmalloc_array(count, sizeof(*requests), GFP_KERNEL);
+	if (!requests)
+		return -ENOMEM;
+
+	for (i = 0; i < count; i++) {
+		size_t name_len;
+
+		if (!names[i])
+			continue;
+		name_len = strnlen(names[i], KSYM_NAME_LEN);
+		if (name_len == KSYM_NAME_LEN)
+			continue;
+
+		requests[request_count].hash =
+			chibihash64((void *)names[i], (ptrdiff_t)name_len, 0ULL);
+		requests[request_count].index = i;
+		requests[request_count].name_len = name_len;
+		request_count++;
+	}
+
+	if (!request_count) {
+		ret = 0;
+		goto out;
+	}
+
+	sort(requests, request_count, sizeof(*requests),
+	     ksu_batch_symbol_request_cmp, NULL);
+	ctx.names = names;
+	ctx.addrs = addrs;
+	ctx.requests = requests;
+	ctx.request_count = request_count;
+	ctx.unresolved = request_count;
+	ctx.resolved = 0;
+
+#ifdef CONFIG_MODULES
+	mutex_lock(&module_mutex);
+#endif
+	ret = kallsyms_on_each_symbol(ksu_batch_kallsyms_cb, &ctx);
+#ifdef CONFIG_MODULES
+	mutex_unlock(&module_mutex);
+#endif
+	if (ret < 0)
+		goto out;
+	ret = ctx.resolved;
+
+out:
+	kvfree(requests);
+	return ret;
+}
+
+// compat to official ksu
+#define find_kernel_symbol_exact 	kallsyms_lookup_retry
+#define ksu_lookup_kernel_symbols	kallsyms_lookup_batched
 
 // ksu_get_ksym_size, return symbol size, return retfail if fail.
 static noinline size_t ksu_get_ksym_size(uintptr_t symbol_addr, size_t retfail)

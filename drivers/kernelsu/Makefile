@@ -11,8 +11,8 @@ MDIR := $(realpath $(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 $(info -- KDIR: $(KDIR))
 $(info -- MDIR: $(MDIR))
 
-# UAPI v5 / EVENT_SERVICES from backslashxx/KernelSU v3.3.0-57.
-CFLAGS_ksu.o += -DKSU_VERSION=32657
+# UAPI v6 from backslashxx/KernelSU v3.3.1-47 (53fd92f39e38f8666f246195eb72581caf74c22c).
+CFLAGS_ksu.o += -DKSU_VERSION=32725
 
 ifndef KSU_EXPECTED_SIZE
 KSU_EXPECTED_SIZE := 0x033b

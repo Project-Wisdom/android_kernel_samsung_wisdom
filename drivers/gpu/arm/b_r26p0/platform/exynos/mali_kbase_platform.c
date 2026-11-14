@@ -412,11 +412,13 @@ static int gpu_dvfs_update_asv_table(struct kbase_device *kbdev)
 		}
 	}
 
-	if (platform->gpu_max_clock_limit >= 1001000 &&
-	    wisdom_gpu_1001_has_dts_opp && wisdom_gpu_1001_has_cal) {
+	if (wisdom_gpu_1001_has_dts_opp && wisdom_gpu_1001_has_cal) {
 		platform->gpu_max_clock = 1001000;
-		GPU_LOG(DVFS_INFO, DUMMY, 0u, 0u,
-			"wisdom 1001 MHz GPU ceiling enabled with calibrated OPP\n");
+		if (platform->gpu_max_clock_limit < 1001000)
+			platform->gpu_max_clock_limit = 1001000;
+		GPU_LOG(DVFS_WARNING, DUMMY, 0u, 0u,
+			"wisdom 1001 MHz GPU ceiling enabled with calibrated OPP (limit %d)\n",
+			platform->gpu_max_clock_limit);
 	} else {
 		GPU_LOG(DVFS_WARNING, DUMMY, 0u, 0u,
 			"wisdom 1001 MHz GPU OPP unavailable (CAL max %d, DTS %d, ASV %d); retaining %d kHz ceiling\n",

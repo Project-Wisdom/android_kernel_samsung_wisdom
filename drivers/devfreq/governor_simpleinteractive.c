@@ -344,6 +344,8 @@ static int devfreq_simple_interactive_register_notifier(struct devfreq *df)
 	}
 #else
 	kthread_bind(data->change_freq_task, BOUND_CPU_NUM);
+	/* kthread_bind() does not start the task. */
+	wake_up_process(data->change_freq_task);
 #endif
 
 	return 0;

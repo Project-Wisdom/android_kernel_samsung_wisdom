@@ -916,5 +916,9 @@ asmlinkage long sys_pidfd_send_signal(int pidfd, int sig,
 
 asmlinkage long sys_close_range(unsigned int fd, unsigned int max_fd,
 				unsigned int flags);
+asmlinkage long sys_process_madvise(int pidfd,
+				    const struct iovec __user *vec,
+				    size_t vlen, int behavior,
+				    unsigned int flags);
 
 #endif

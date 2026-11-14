@@ -1271,6 +1271,68 @@ unsigned long reclaim_clean_pages_from_list(struct zone *zone,
 	return ret;
 }
 
+/* Reclaim pages explicitly isolated by MADV_PAGEOUT. */
+unsigned long reclaim_pages(struct list_head *page_list)
+{
+	unsigned long nr_reclaimed = 0;
+	unsigned long nr_dirty = 0;
+	unsigned long nr_unqueued_dirty = 0;
+	unsigned long nr_congested = 0;
+	unsigned long nr_writeback = 0;
+	unsigned long nr_immediate = 0;
+	struct zone *zone = NULL;
+	struct page *page;
+	LIST_HEAD(zone_page_list);
+	struct scan_control sc = {
+		.gfp_mask = GFP_KERNEL,
+		.priority = DEF_PRIORITY,
+		.may_writepage = 1,
+		.may_unmap = 1,
+		.may_swap = 1,
+	};
+
+	while (!list_empty(page_list)) {
+		page = lru_to_page(page_list);
+		if (!zone) {
+			zone = page_zone(page);
+			INIT_LIST_HEAD(&zone_page_list);
+		}
+
+		if (page_zone(page) == zone) {
+			ClearPageActive(page);
+			list_move(&page->lru, &zone_page_list);
+			continue;
+		}
+
+		nr_reclaimed += shrink_page_list(&zone_page_list, zone, &sc,
+				TTU_UNMAP | TTU_IGNORE_ACCESS,
+				&nr_dirty, &nr_unqueued_dirty,
+				&nr_congested, &nr_writeback,
+				&nr_immediate, false);
+		while (!list_empty(&zone_page_list)) {
+			page = lru_to_page(&zone_page_list);
+			list_del(&page->lru);
+			putback_lru_page(page);
+		}
+		zone = NULL;
+	}
+
+	if (!list_empty(&zone_page_list)) {
+		nr_reclaimed += shrink_page_list(&zone_page_list, zone, &sc,
+				TTU_UNMAP | TTU_IGNORE_ACCESS,
+				&nr_dirty, &nr_unqueued_dirty,
+				&nr_congested, &nr_writeback,
+				&nr_immediate, false);
+		while (!list_empty(&zone_page_list)) {
+			page = lru_to_page(&zone_page_list);
+			list_del(&page->lru);
+			putback_lru_page(page);
+		}
+	}
+
+	return nr_reclaimed;
+}
+
 /*
  * Attempt to remove the specified page from its LRU.  Only take this page
  * if it is of the appropriate PageActive status.  Pages which are being

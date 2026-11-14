@@ -805,6 +805,8 @@ __SYSCALL(__NR_membarrier, sys_membarrier)
 __SYSCALL(__NR_pidfd_open, sys_pidfd_open)
 #define __NR_close_range 436
 __SYSCALL(__NR_close_range, sys_close_range)
+#define __NR_process_madvise 440
+__SYSCALL(__NR_process_madvise, compat_sys_process_madvise)
 
 /*
  * Please add new compat syscalls above this comment and update

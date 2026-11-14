@@ -33,6 +33,15 @@ config MALI_DVFS
     help
       Choose this option to enable DVFS in the Mali Midgard DDK.
 
+config MALI_WISDOM_GPU_1001MHZ
+    bool "Allow the SM-P205 1001 MHz GPU OPP"
+    depends on MALI_TMIX_R26P0 && MALI_MIDGARD && MALI_DVFS && CAL_IF
+    default n
+    help
+      Allow the 1001 MHz GPU operating point on wisdom only when its
+      device-tree OPP and calibrated ECT frequency/voltage entry are present,
+      and the silicon CAL maximum supports that rate.
+
 config MALI_RT_PM
     bool "Enable EXYNOS Runtime power management"
     default y

@@ -368,6 +368,10 @@ static int gpu_dvfs_update_asv_table(struct kbase_device *kbdev)
 	int table_idx;
 	struct device_node *np;
 	int i, j, cal_freq, cal_vol;
+#ifdef CONFIG_MALI_WISDOM_GPU_1001MHZ
+	int wisdom_gpu_1001_has_dts_opp = 0;
+	int wisdom_gpu_1001_has_cal = 0;
+#endif
 
 	np = kbdev->dev->of_node;
 	gpu_update_config_data_int_array(np, "gpu_dvfs_table_size", of_data_int_array, 2);
@@ -391,6 +395,35 @@ static int gpu_dvfs_update_asv_table(struct kbase_device *kbdev)
 			cal_get_dvfs_lv_num, dvfs_table_row_num);
 
 	gpu_update_config_data_int_array(np, "gpu_dvfs_table", of_data_int_array, dvfs_table_size);
+
+#ifdef CONFIG_MALI_WISDOM_GPU_1001MHZ
+	for (j = 0; j < dvfs_table_row_num; j++) {
+		table_idx = j * dvfs_table_col_num;
+		if (of_data_int_array[table_idx] == 1001000) {
+			wisdom_gpu_1001_has_dts_opp = 1;
+			break;
+		}
+	}
+
+	for (i = 0; i < cal_get_dvfs_lv_num; i++) {
+		if (g3d_rate_volt[i].rate == 1001000 && g3d_rate_volt[i].volt > 0) {
+			wisdom_gpu_1001_has_cal = 1;
+			break;
+		}
+	}
+
+	if (platform->gpu_max_clock_limit >= 1001000 &&
+	    wisdom_gpu_1001_has_dts_opp && wisdom_gpu_1001_has_cal) {
+		platform->gpu_max_clock = 1001000;
+		GPU_LOG(DVFS_INFO, DUMMY, 0u, 0u,
+			"wisdom 1001 MHz GPU ceiling enabled with calibrated OPP\n");
+	} else {
+		GPU_LOG(DVFS_WARNING, DUMMY, 0u, 0u,
+			"wisdom 1001 MHz GPU OPP unavailable (CAL max %d, DTS %d, ASV %d); retaining %d kHz ceiling\n",
+			platform->gpu_max_clock_limit, wisdom_gpu_1001_has_dts_opp,
+			wisdom_gpu_1001_has_cal, platform->gpu_max_clock);
+	}
+#endif
 
 	for (i = 0; i < cal_get_dvfs_lv_num; i++) {
 		cal_freq = g3d_rate_volt[i].rate;

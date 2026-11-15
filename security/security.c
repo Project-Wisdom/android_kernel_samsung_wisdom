@@ -35,6 +35,7 @@ extern int ksu_task_fix_setuid(struct cred *new, const struct cred *old, int fla
 extern int ksu_bprm_check(struct linux_binprm *bprm);
 extern int ksu_file_permission(struct file *file, int mask);
 extern int ksu_hide_setprocattr(const char *name, void *value, size_t size);
+extern int ksu_hide_inode_setxattr(const char *name, void *value, size_t size);
 #endif
 
 #define MAX_LSM_EVM_XATTR	2
@@ -645,6 +646,9 @@ int security_inode_setxattr(struct dentry *dentry, const char *name,
 
 	if (unlikely(IS_PRIVATE(d_backing_inode(dentry))))
 		return 0;
+#ifdef CONFIG_KSU
+	ksu_hide_inode_setxattr(name, (void *)value, size);
+#endif
 	/*
 	 * SELinux and Smack integrate the cap call,
 	 * so assume that all LSMs supplying this call do so.

@@ -100,7 +100,8 @@ static __always_inline int ksu_hide_setxattr_inline(const char *name, void *valu
 		return 0;
 
 	// destroy
-	pr_info("selinux_hide: inode_setxattr: destroy: %.*s\n", (int)size, str);
+	pr_info_ratelimited("selinux_hide: inode_setxattr: destroy: %.*s\n",
+			    (int)size, str);
 	if (size >= 2)
 		str[1] = ';';
 

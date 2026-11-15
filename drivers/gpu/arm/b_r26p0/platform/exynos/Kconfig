@@ -38,9 +38,13 @@ config MALI_WISDOM_GPU_1001MHZ
     depends on MALI_TMIX_R26P0 && MALI_MIDGARD && MALI_DVFS && CAL_IF
     default n
     help
-      Allow the 1001 MHz GPU operating point on wisdom only when its
-      device-tree OPP and calibrated ECT frequency/voltage entry are present,
-      and the silicon CAL maximum supports that rate.
+      Allow the 1001 MHz GPU operating point on wisdom when its
+      device-tree OPP and calibrated ECT ASV frequency/voltage entry
+      (with positive voltage) are present, raising the driver's
+      845 MHz ECT CAL maximum limit to 1001000 kHz.
+
+      This symbol defaults to disabled (n) for other targets, but is
+      explicitly enabled (=y) in wisdom_defconfig for the SM-P205 build.
 
 config MALI_RT_PM
     bool "Enable EXYNOS Runtime power management"

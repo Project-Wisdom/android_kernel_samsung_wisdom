@@ -40,7 +40,7 @@ int dsim_doze(struct dsim_device *dsim)
 
 	if (dsim->doze_state == DOZE_STATE_SUSPEND) {
 		/* Panel power on */
-		run_list(dsim->dev, "dsim_set_panel_power_enable");
+		run_list(dsim->dev, "dsim_set_panel_power_enable", false);
 	}
 
 	/* Do DPHY reset */
@@ -63,7 +63,7 @@ int dsim_doze(struct dsim_device *dsim)
 		dsim_info("dsim_%d enabled", dsim->id);
 		/* Panel reset should be set after LP-11 */
 		if (dsim->doze_state == DOZE_STATE_SUSPEND)
-			run_list(dsim->dev, "dsim_reset_panel");
+			run_list(dsim->dev, "dsim_reset_panel", false);
 	}
 
 	dsim_reg_start(dsim->id);

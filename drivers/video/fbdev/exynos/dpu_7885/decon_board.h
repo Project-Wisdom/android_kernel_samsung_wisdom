@@ -18,7 +18,7 @@ extern unsigned int lcdtype;
 extern int boot_panel_id;
 #endif
 
-extern void run_list(struct device *dev, const char *name);
+int run_list(struct device *dev, const char *name, bool continue_on_error);
 extern void run_action(struct device *dev, const char *name, const char *type, const char *subinfo);
 extern void run_action_list(struct device *dev, const char *name, const char **type_list);
 extern void run_timer_from(struct device *dev, const char *name, const char *timer_name, unsigned int ms);

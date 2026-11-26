@@ -352,7 +352,7 @@ void dsim_reg_dphy_reset(u32 id);
 void dsim_reg_dphy_resetn(u32 id, u32 en);
 int dsim_reg_exit_ulps_and_start(u32 id, u32 ddi_type, u32 lanes);
 int dsim_reg_stop_and_enter_ulps(u32 id, u32 ddi_type, u32 lanes);
-void dsim_reg_start(u32 id);
+int dsim_reg_start(u32 id);
 void dsim_reg_stop(u32 id, u32 lanes);
 void dsim_reg_runtime_stop(u32 id, u32 lanes);
 void dsim_reg_wr_tx_payload(u32 id, u32 payload);

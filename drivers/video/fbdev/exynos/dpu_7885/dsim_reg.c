@@ -1701,8 +1701,9 @@ int dsim_reg_exit_ulps_and_start(u32 id, u32 ddi_type, u32 lanes)
 
 	/* try to exit ULPS mode. The sequence is depends on DDI type */
 	ret = dsim_reg_set_ulps_by_ddi(id, ddi_type, lanes, 0);
-	dsim_reg_start(id);
-	return ret;
+	if (ret)
+		return ret;
+	return dsim_reg_start(id);
 }
 
 /* Unset clocks and lanes and enter ULPS mode */
@@ -1733,10 +1734,15 @@ int dsim_reg_stop_and_enter_ulps(u32 id, u32 ddi_type, u32 lanes)
 }
 
 /* Set clocks and lanes and HS ready */
-void dsim_reg_start(u32 id)
+int dsim_reg_start(u32 id)
 {
-	dsim_reg_set_hs_clock(id, 1);
+	int ret;
+
+	ret = dsim_reg_set_hs_clock(id, 1);
+	if (ret)
+		return ret;
 	dsim_reg_set_int(id, 1);
+	return 0;
 }
 
 /* Unset clocks and lanes and stop_state */

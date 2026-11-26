@@ -431,16 +431,18 @@ static int decide_subinfo(struct device_node *np, struct action_info *action)
 		action->gpio = of_get_named_gpio(np->parent, subinfo, 0);
 		if (!gpio_is_valid(action->gpio)) {
 			dbg_warn("of_get_named_gpio fail %d %s\n", action->gpio, subinfo);
-			ret = -EINVAL;
+			ret = action->gpio < 0 ? action->gpio : -EINVAL;
 		}
 		break;
 	case ACTION_REGULATOR_ENABLE:
 	case ACTION_REGULATOR_DISABLE:
 		action->bulk = kzalloc(sizeof(struct regulator_bulk_data), GFP_KERNEL);
+		if (!action->bulk)
+			return -ENOMEM;
 		action->bulk->supply = subinfo;
 		ret = regulator_bulk_get(NULL, 1, action->bulk);
 		if (ret < 0)
-			dbg_warn("regulator_bulk_get fail %d %s\n", ret, subinfo);
+			goto exit;
 
 		if (is_dummy_regulator(action->bulk)) {
 			dbg_warn("regulator_bulk_get invalid %s maybe dummy regulator\n", subinfo);
@@ -450,10 +452,12 @@ static int decide_subinfo(struct device_node *np, struct action_info *action)
 		break;
 	case ACTION_REGULATOR_SET_VOLTAGE:
 		action->bulk = kzalloc(sizeof(struct regulator_bulk_data), GFP_KERNEL);
+		if (!action->bulk)
+			return -ENOMEM;
 		action->bulk->supply = subinfo;
 		ret = regulator_bulk_get(NULL, 1, action->bulk);
 		if (ret < 0)
-			dbg_warn("regulator_bulk_get fail %d %s\n", ret, subinfo);
+			goto exit;
 
 		if (is_dummy_regulator(action->bulk)) {
 			dbg_warn("regulator_bulk_get invalid %s maybe dummy regulator\n", subinfo);
@@ -659,66 +663,77 @@ struct device_node *of_find_decon_board(struct device *dev)
 	return np;
 }
 
+static void discard_actions(struct list_head *head)
+{
+	struct action_info *action, *next;
+
+	list_for_each_entry_safe(action, next, head, node) {
+		list_del(&action->node);
+		if (action->bulk) {
+			if (!IS_ERR_OR_NULL(action->bulk->consumer))
+				regulator_bulk_free(1, action->bulk);
+			kfree(action->bulk);
+		}
+		kfree(action);
+	}
+}
+
 static int make_list(struct device *dev, struct list_head *lh, const char *name)
 {
-	struct device_node *np = NULL;
+	struct device_node *board, *np;
 	struct action_info *action;
 	int i, count, ret = 0;
-	const char *type = NULL;
-	const char *subinfo = NULL;
+	const char *type, *subinfo;
 
-	np = of_find_decon_board(dev);
-
-	np = of_find_node_by_name(np, name);
+	board = of_find_decon_board(dev);
+	if (!board)
+		return -ENODEV;
+	np = of_get_child_by_name(board, name);
+	of_node_put(board);
 	if (!np) {
-		dbg_info("%s node does not exist in %s so create dummy\n", name, BOARD_DTS_NAME);
-		action = kzalloc(sizeof(struct action_info), GFP_KERNEL);
-		list_add_tail(&action->node, lh);
+		/* Boards can omit the early power sequence. */
 		return 0;
 	}
 
 	count = of_property_count_strings(np, "type");
-	if (count < 0 || !count || count % 2) {
-		dbg_warn("%s node type count %d invalid so create dummy\n", name, count);
-		action = kzalloc(sizeof(struct action_info), GFP_KERNEL);
-		list_add_tail(&action->node, lh);
-		return -EINVAL;
+	if (count <= 0 || count % 2) {
+		ret = -EINVAL;
+		goto out;
 	}
 
 	count /= 2;
-
 	for (i = 0; i < count; i++) {
 		of_property_read_string_index(np, "type", i * 2, &type);
 		of_property_read_string_index(np, "type", i * 2 + 1, &subinfo);
 
-		if (!get_boot_lcdconnected() && !STRNEQ("delay", type) && !STRNEQ("timer", type)) {
-			dbg_info("lcdtype(%d) is invalid, so skip to add %s: %2d: %s\n", get_boot_lcdtype(), name, count, type);
+		if (!get_boot_lcdconnected() && !STRNEQ("delay", type) && !STRNEQ("timer", type))
 			continue;
-		}
 
-		action = kzalloc(sizeof(struct action_info), GFP_KERNEL);
+		action = kzalloc(sizeof(*action), GFP_KERNEL);
+		if (!action) {
+			ret = -ENOMEM;
+			goto out;
+		}
+		list_add_tail(&action->node, lh);
 		action->type = type;
 		action->subinfo = subinfo;
 
 		ret = decide_type(action);
 		if (ret < 0)
-			break;
+			goto out;
 		ret = decide_subinfo(np, action);
 		if (ret < 0)
-			break;
+			goto out;
 
 		if (of_property_count_strings(np, "desc") == count)
 			of_property_read_string_index(np, "desc", i, &action->desc);
-
-		list_add_tail(&action->node, lh);
 	}
 
-	if (ret < 0) {
-		kfree(action);
-		BUG();
-	}
-
-	return ret;
+out:
+	of_node_put(np);
+	if (ret < 0)
+		discard_actions(lh);
+	return ret < 0 ? ret : 0;
 }
 
 static int make_text(struct device *dev, struct list_head *lh, const char *name, const char **type_list)
@@ -785,25 +800,29 @@ static int make_text(struct device *dev, struct list_head *lh, const char *name,
 	return ret;
 }
 
-static int do_list(struct list_head *lh)
+static int do_list(struct list_head *lh, bool continue_on_error)
 {
 	struct action_info *action;
-	int ret = 0;
+	int first_error = 0;
 	u64 us_delta;
 
 	list_for_each_entry(action, lh, node) {
+		int ret = 0;
+
 		switch (action->idx) {
 		case ACTION_GPIO_HIGH:
 			ret = gpio_request_one(action->gpio, GPIOF_OUT_INIT_HIGH, NULL);
 			if (ret < 0)
 				dbg_warn("gpio_request_one fail %d, %d, %s\n", ret, action->gpio, action->subinfo);
-			gpio_free(action->gpio);
+			else
+				gpio_free(action->gpio);
 			break;
 		case ACTION_GPIO_LOW:
 			ret = gpio_request_one(action->gpio, GPIOF_OUT_INIT_LOW, NULL);
 			if (ret < 0)
 				dbg_warn("gpio_request_one fail %d, %d, %s\n", ret, action->gpio, action->subinfo);
-			gpio_free(action->gpio);
+			else
+				gpio_free(action->gpio);
 			break;
 		case ACTION_REGULATOR_ENABLE:
 			ret = regulator_enable(action->bulk->consumer);
@@ -836,7 +855,7 @@ static int do_list(struct list_head *lh)
 			usleep_range(action->param[0], action->param[1]);
 			break;
 		case ACTION_PINCTRL:
-			pinctrl_select_state(action->pins, action->state);
+			ret = pinctrl_select_state(action->pins, action->state);
 			break;
 		case ACTION_TIMER_START:
 			action->timer->start = local_clock();
@@ -871,12 +890,15 @@ static int do_list(struct list_head *lh)
 			ret = -EINVAL;
 			break;
 		}
+		if (ret < 0) {
+			if (!continue_on_error)
+				return ret;
+			if (!first_error)
+				first_error = ret;
+		}
 	}
 
-	if (ret < 0)
-		BUG();
-
-	return ret;
+	return first_error;
 }
 
 static inline struct list_head *find_list(const char *name)
@@ -904,22 +926,23 @@ static inline struct list_head *find_list(const char *name)
 	return &dt_node->node;
 }
 
-void run_list(struct device *dev, const char *name)
+int run_list(struct device *dev, const char *name, bool continue_on_error)
 {
-	struct list_head *lh = NULL;
+	struct list_head *lh;
+	int ret;
 
 	if (!name)
-		return;
+		return -EINVAL;
 
 	lh = find_list(name);
-
-	if (unlikely(list_empty(lh))) {
-		dbg_info("%s is empty, so make list\n", name);
-		make_list(dev, lh, name);
+	if (list_empty(lh)) {
+		ret = make_list(dev, lh, name);
+		if (ret)
+			return ret;
 		dump_list(lh);
 	}
 
-	do_list(lh);
+	return do_list(lh, continue_on_error);
 }
 
 /**
@@ -964,7 +987,7 @@ void run_action_list(struct device *dev, const char *name, const char **type_lis
 		dump_list(lh);
 	}
 
-	do_list(lh);
+	do_list(lh, false);
 }
 
 /**
@@ -990,7 +1013,7 @@ void run_action(struct device *dev, const char *name, const char *type, const ch
 		dump_list(lh);
 	}
 
-	do_list(lh);
+	do_list(lh, false);
 }
 
 /**

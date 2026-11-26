@@ -668,37 +668,28 @@ static int dsim_get_clocks(struct dsim_device *dsim)
 
 static int dsim_reset_panel(struct dsim_device *dsim)
 {
-	dsim_info("%s\n", __func__);
+	int ret;
 
-	run_list(dsim->dev, __func__);
-
-	call_panel_ops(dsim, after_reset, dsim);
-
-	return 0;
+	ret = run_list(dsim->dev, __func__, false);
+	if (ret)
+		return ret;
+	return call_panel_ops(dsim, after_reset, dsim);
 }
 
 int dsim_set_panel_power_early(struct dsim_device *dsim)
 {
-	dsim_info("%s +\n", __func__);
-
-	run_list(dsim->dev, __func__);
-
-	dsim_info("%s -\n", __func__);
-
-	return 0;
+	return run_list(dsim->dev, __func__, false);
 }
 
 static int dsim_set_panel_power(struct dsim_device *dsim, bool on)
 {
-	dsim_info("%s: %d\n", __func__, on);
+	const char *name = on ? "dsim_set_panel_power_enable" :
+				"dsim_set_panel_power_disable";
 
-	if (on)
-		run_list(dsim->dev, "dsim_set_panel_power_enable");
-	else
-		run_list(dsim->dev, "dsim_set_panel_power_disable");
-
-	return 0;
+	return run_list(dsim->dev, name, !on);
 }
+
+static int dsim_disable(struct dsim_device *dsim);
 
 int dsim_runtime_reset(struct dsim_device *dsim)
 {
@@ -713,28 +704,33 @@ int dsim_runtime_reset(struct dsim_device *dsim)
 
 	dsim_reg_runtime_stop(dsim->id, dsim->data_lane);
 
-	dsim_reg_set_clocks(dsim->id, &dsim->clks, &dsim->lcd_info.dphy_pms, 1);
+	ret = dsim_reg_set_clocks(dsim->id, &dsim->clks,
+				  &dsim->lcd_info.dphy_pms, 1);
+	if (ret)
+		goto err_disable;
 
 	dsim_reg_set_lanes(dsim->id, dsim->data_lane, 1);
 
 	dsim_reg_set_esc_clk_on_lane(dsim->id, 1, dsim->data_lane);
 	dsim_reg_enable_word_clock(dsim->id, 1);
 
-	if (dsim_reg_init(dsim->id, &dsim->lcd_info, dsim->data_lane_cnt,
-			&dsim->clks) < 0) {
-		dsim_info("dsim_%d already enabled", dsim->id);
-		ret = -EBUSY;
-	} else {
-		dsim_info("dsim_%d enabled", dsim->id);
-		/* Panel reset should be set after LP-11 */
-		dsim_reset_panel(dsim);
-	}
+	ret = dsim_reg_init(dsim->id, &dsim->lcd_info, dsim->data_lane_cnt,
+			    &dsim->clks);
+	if (ret)
+		goto err_disable;
 
-	dsim_reg_start(dsim->id);
-	dsim->state = DSIM_STATE_ON;
+	/* Panel reset should be set after LP-11. */
+	ret = dsim_reset_panel(dsim);
+	if (ret)
+		goto err_disable;
 
-	dsim_info("%s -\n", __func__);
+	ret = dsim_reg_start(dsim->id);
+	if (ret)
+		goto err_disable;
+	return 0;
 
+err_disable:
+	dsim_disable(dsim);
 	return ret;
 }
 
@@ -775,18 +771,16 @@ int dphy_power_on(struct dsim_device *dsim, int on)
 }
 #endif
 
-static int dsim_disable(struct dsim_device *dsim);
-
 static int dsim_enable(struct dsim_device *dsim)
 {
 	int ret = 0;
 
 	enum dsim_state state = dsim->state;
 
-	if (dsim->state == DSIM_STATE_ON) {
+	if (state == DSIM_STATE_ON) {
 #if defined(CONFIG_EXYNOS_DOZE)
 		if (IS_DOZE(dsim->doze_state))
-			call_panel_ops(dsim, displayon, dsim);
+			return call_panel_ops(dsim, displayon, dsim);
 #endif
 		goto exit;
 	}
@@ -811,21 +805,29 @@ static int dsim_enable(struct dsim_device *dsim)
 		goto err_pm;
 
 	M20_MARK();
-	dsim_set_panel_power_early(dsim);
+	ret = dsim_set_panel_power_early(dsim);
+	if (ret)
+		goto err_power;
 
-	if (state != DSIM_STATE_INIT)
-		call_panel_ops(dsim, resume_early, dsim);
+	if (state != DSIM_STATE_INIT) {
+		ret = call_panel_ops(dsim, resume_early, dsim);
+		if (ret)
+			goto err_power;
+	}
 
 	/* Panel power on */
 #if defined(CONFIG_EXYNOS_DOZE)
 	if (IS_DOZE(dsim->doze_state))
 		dsim_info("%s: exit_doze\n", __func__);
 	else
-		dsim_set_panel_power(dsim, 1);
+		ret = dsim_set_panel_power(dsim, true);
 #else
 	M20_MARK();
-	dsim_set_panel_power(dsim, 1);
+	ret = dsim_set_panel_power(dsim, true);
 #endif
+
+	if (ret)
+		goto err_power;
 
 	/* check whether the bootloader init has been done */
 	M20_MARK();
@@ -865,15 +867,20 @@ static int dsim_enable(struct dsim_device *dsim)
 	if (IS_DOZE(dsim->doze_state))
 		dsim_info("%s: exit_doze\n", __func__);
 	else
-		dsim_reset_panel(dsim);
+		ret = dsim_reset_panel(dsim);
 #else
 	M20_MARK();
-	dsim_reset_panel(dsim);
+	ret = dsim_reset_panel(dsim);
 #endif
+
+	if (ret)
+		goto err_link;
 
 init_end:
 	M20_MARK();
-	dsim_reg_start(dsim->id);
+	ret = dsim_reg_start(dsim->id);
+	if (ret)
+		goto err_link;
 
 	dsim->state = DSIM_STATE_ON;
 
@@ -900,7 +907,8 @@ exit:
 err_link:
 	dsim_reg_stop(dsim->id, dsim->data_lane);
 err_power:
-	dsim_set_panel_power(dsim, false);
+	if (dsim_set_panel_power(dsim, false))
+		dev_err(dsim->dev, "failed to roll back panel power\n");
 	dphy_power_on(dsim, 0);
 err_pm:
 #if defined(CONFIG_PM)
@@ -913,8 +921,10 @@ err_pm:
 
 static int dsim_disable(struct dsim_device *dsim)
 {
+	int ret;
+
 	if (dsim->state == DSIM_STATE_OFF)
-		goto exit;
+		return 0;
 
 	dsim_info("+ %s\n", __func__);
 
@@ -927,16 +937,16 @@ static int dsim_disable(struct dsim_device *dsim)
 
 	/* Wait for current read & write CMDs. */
 	mutex_lock(&dsim->cmd_lock);
-	del_timer(&dsim->cmd_timer);
 	dsim->state = DSIM_STATE_OFF;
 	mutex_unlock(&dsim->cmd_lock);
 
 	disable_irq(dsim->res.irq);
+	del_timer_sync(&dsim->cmd_timer);
 	dsim_reg_stop(dsim->id, dsim->data_lane);
 
 	dphy_power_on(dsim, 0);
 
-	dsim_set_panel_power(dsim, 0);
+	ret = dsim_set_panel_power(dsim, false);
 
 #if defined(CONFIG_PM)
 	pm_runtime_put_sync(dsim->dev);
@@ -944,10 +954,9 @@ static int dsim_disable(struct dsim_device *dsim)
 	dsim_runtime_suspend(dsim->dev);
 #endif
 
-exit:
 	dsim_info("- %s\n", __func__);
 
-	return 0;
+	return ret;
 }
 
 static int dsim_enter_ulps(struct dsim_device *dsim)
@@ -1005,47 +1014,63 @@ static int dsim_exit_ulps(struct dsim_device *dsim)
 	}
 
 #if defined(CONFIG_PM)
-	pm_runtime_get_sync(dsim->dev);
+	ret = pm_runtime_resume_and_get(dsim->dev);
 #else
-	dsim_runtime_resume(dsim->dev);
+	ret = dsim_runtime_resume(dsim->dev);
 #endif
+	if (ret < 0)
+		goto err;
 
 	dpu_sysreg_set_lpmux(dsim->res.ss_regs);
 
-	dphy_power_on(dsim, 1);
+	ret = dphy_power_on(dsim, 1);
+	if (ret)
+		goto err_pm;
 
 	dsim_reg_dphy_reset(dsim->id);
 	dsim_reg_sw_reset(dsim->id);
 
-	dsim_reg_set_clocks(dsim->id, &dsim->clks,
-			&dsim->lcd_info.dphy_pms, 1);
+	ret = dsim_reg_set_clocks(dsim->id, &dsim->clks,
+				  &dsim->lcd_info.dphy_pms, 1);
+	if (ret)
+		goto err_phy;
 
 	dsim_reg_set_lanes(dsim->id, dsim->data_lane, 1);
 
 	dsim_reg_set_esc_clk_on_lane(dsim->id, 1, dsim->data_lane);
 	dsim_reg_enable_word_clock(dsim->id, 1);
 
-	if (dsim_reg_init(dsim->id, &dsim->lcd_info, dsim->data_lane_cnt,
-				&dsim->clks) < 0) {
-		dsim_info("dsim_%d already enabled", dsim->id);
-		enable_irq(dsim->res.irq);
-		return -EBUSY;
-	}
+	ret = dsim_reg_init(dsim->id, &dsim->lcd_info, dsim->data_lane_cnt,
+			    &dsim->clks);
+	if (ret)
+		goto err_link;
 
 	ret = dsim_reg_exit_ulps_and_start(dsim->id, dsim->lcd_info.ddi_type,
-			dsim->data_lane);
-	if (ret < 0)
-		dsim_dump(dsim);
+					  dsim->data_lane);
+	if (ret)
+		goto err_link;
 
 	dsim->state = DSIM_STATE_ON;
 
 	enable_irq(dsim->res.irq);
 
 	DPU_EVENT_LOG(DPU_EVT_EXIT_ULPS, &dsim->sd, start);
+	return 0;
+
+err_link:
+	dsim_reg_stop(dsim->id, dsim->data_lane);
+err_phy:
+	dphy_power_on(dsim, 0);
+err_pm:
+#if defined(CONFIG_PM)
+	pm_runtime_put_sync(dsim->dev);
+#else
+	dsim_runtime_suspend(dsim->dev);
+#endif
 err:
 	dsim_dbg("%s -\n", __func__);
 
-	return 0;
+	return ret;
 }
 
 static int dsim_s_stream(struct v4l2_subdev *sd, int enable)

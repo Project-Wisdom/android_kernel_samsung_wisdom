@@ -7,3 +7,9 @@ config EXYNOS_DECON_LCD_HX83112A_M20
 	depends on EXYNOS_DECON_LCD && EXYNOS_MIPI_DSIM
 	help
 	  Himax HX83112A panel used on the Galaxy M20 (m20lte).
+
+config EXYNOS_DECON_LCD_HX8279D_WISDOM
+	bool "HX8279D_WISDOM LCD driver"
+	depends on EXYNOS_DECON_LCD && EXYNOS_MIPI_DSIM
+	help
+	  HX8279D panel used on Wisdom.

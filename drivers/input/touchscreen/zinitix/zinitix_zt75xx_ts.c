@@ -96,16 +96,13 @@ static bool bypass_mode = false;
 #endif
 
 /* Upgrade Method*/
-#define TOUCH_ONESHOT_UPGRADE		1
 /* if you use isp mode, you must add i2c device :
 name = "zinitix_isp" , addr 0x50*/
 
 /* resolution offset */
 #define ABS_PT_OFFSET				(-1)
 
-#define TOUCH_FORCE_UPGRADE		1
 #define USE_CHECKSUM			1
-#define CHECK_HWID			0
 
 #define CHIP_OFF_DELAY			50 /*ms*/
 #define CHIP_ON_DELAY			50 /*ms*/
@@ -648,7 +645,6 @@ struct bt532_ts_info {
 	struct capa_info				cap_info;
 	struct point_info				touch_info;
 	struct point_info				reported_touch_info;
-	unsigned char *fw_data;
 	u16								icon_event_reg;
 	u16								prev_icon_event;
 	/*u16								event_type;*/
@@ -702,6 +698,7 @@ struct bt532_ts_info {
 	bool tsp_pwr_enabled;
 #ifdef CONFIG_VBUS_NOTIFIER
 	struct notifier_block vbus_nb;
+	bool vbus_registered;
 #endif
 	u8 cover_type;
 	bool flip_enable;
@@ -1422,8 +1419,6 @@ static bool bt532_power_sequence(struct bt532_ts_info *info)
 	int retry = 0;
 	u16 chip_code;
 
-	info->cap_info.ic_fw_size = 32*1024;
-
 retry_power_sequence:
 	if (write_reg(client, 0xc000, 0x0001) != I2C_SUCCESS) {
 		input_err(true, &client->dev, "Failed to send power sequence(vendor cmd enable)\n");
@@ -1439,16 +1434,11 @@ retry_power_sequence:
 	input_info(true, &client->dev, "%s: chip code = 0x%x\n", __func__, chip_code);
 	usleep_range(10, 10);
 
-	if(chip_code == ZT7554_CHIP_CODE)
-		info->cap_info.ic_fw_size = 64*1024;
-	else if(chip_code == ZT7548_CHIP_CODE)
-		info->cap_info.ic_fw_size = 48*1024;
-	else if(chip_code == ZT7538_CHIP_CODE)
-		info->cap_info.ic_fw_size = 44*1024;
-	else if(chip_code == BT43X_CHIP_CODE)
-		info->cap_info.ic_fw_size = 24*1024;
-	else if(chip_code == BT53X_CHIP_CODE)
-		info->cap_info.ic_fw_size = 32*1024;
+	if (chip_code != ZT7548_CHIP_CODE) {
+		dev_err(&client->dev, "unsupported touchscreen chip %#x\n", chip_code);
+		return false;
+	}
+	info->cap_info.ic_fw_size = 48 * 1024;
 
 	if (write_cmd(client, 0xc004) != I2C_SUCCESS) {
 		input_err(true, &client->dev, "Failed to send power sequence(intn clear)\n");
@@ -1586,53 +1576,6 @@ static bool crc_check(struct bt532_ts_info *info)
 		return false;
 }
 
-#if TOUCH_ONESHOT_UPGRADE
-static bool ts_check_need_upgrade(struct bt532_ts_info *info,
-	u16 cur_version, u16 cur_minor_version, u16 cur_reg_version, u16 cur_hw_id)
-{
-	u16	new_version;
-	u16	new_minor_version;
-	u16	new_reg_version;
-#if CHECK_HWID
-	u16	new_hw_id;
-#endif
-
-	new_version = (u16) (info->fw_data[52] | (info->fw_data[53]<<8));
-	new_minor_version = (u16) (info->fw_data[56] | (info->fw_data[57]<<8));
-	new_reg_version = (u16) (info->fw_data[60] | (info->fw_data[61]<<8));
-
-#if CHECK_HWID
-	new_hw_id = (u16) (fw_data[0x7528] | (fw_data[0x7529]<<8));
-	input_info(true, &info->client->dev, "cur HW_ID = 0x%x, new HW_ID = 0x%x\n",
-							cur_hw_id, new_hw_id);
-	if (cur_hw_id != new_hw_id)
-		return false;
-#endif
-
-	input_info(true, &info->client->dev, "cur version = 0x%x, new version = 0x%x\n",
-							cur_version, new_version);
-	input_info(true, &info->client->dev, "cur minor version = 0x%x, new minor version = 0x%x\n",
-						cur_minor_version, new_minor_version);
-	input_info(true, &info->client->dev, "cur reg data version = 0x%x, new reg data version = 0x%x\n",
-						cur_reg_version, new_reg_version);
-
-	if (cur_version > 0xFF)
-		return true;
-	if (cur_version < new_version)
-		return true;
-	else if (cur_version > new_version)
-		return false;
-	if (cur_minor_version < new_minor_version)
-		return true;
-	else if (cur_minor_version > new_minor_version)
-		return false;
-	if (cur_reg_version < new_reg_version)
-		return true;
-
-	return false;
-}
-#endif
-
 #define TC_SECTOR_SZ		8
 #define TC_NVM_SECTOR_SZ	64
 #ifdef TCLM_CONCEPT
@@ -1640,8 +1583,7 @@ static bool ts_check_need_upgrade(struct bt532_ts_info *info,
 #define TC_SECTOR_SZ_READ		8
 #endif
 
-#if TOUCH_ONESHOT_UPGRADE || TOUCH_FORCE_UPGRADE \
-	|| defined(SEC_FACTORY_TEST)
+#ifdef SEC_FACTORY_TEST
 static u8 ts_upgrade_firmware(struct bt532_ts_info *info,
 	const u8 *firmware_data, u32 size)
 {
@@ -2064,108 +2006,6 @@ static int ic_version_check(struct bt532_ts_info *info)
 	cap->hw_id = data[6] | (data[7] << 8);
 
 error:
-	return ret;
-}
-
-static int fw_update_work(struct bt532_ts_info *info, bool force_update)
-{
-	struct bt532_ts_platform_data *pdata = info->pdata;
-	struct capa_info *cap = &(info->cap_info);
-	int ret;
-	bool need_update = false;
-	const struct firmware *tsp_fw = NULL;
-	char fw_path[MAX_FW_PATH];
-	u16 chip_eeprom_info;
-#ifdef TCLM_CONCEPT
-	int restore_cal = 0;
-#endif
-	snprintf(fw_path, MAX_FW_PATH, "%s", pdata->firmware_name);
-	input_info(true, &info->client->dev,
-		"%s: start\n", __func__);
-
-	ret = request_firmware(&tsp_fw, fw_path, &(info->client->dev));
-	if (ret < 0) {
-		input_info(true, &info->client->dev,
-			"%s: Firmware image %s not available\n", __func__, fw_path);
-		goto fw_request_fail;
-	}
-	if (tsp_fw->size != cap->ic_fw_size) {
-		ret = -EINVAL;
-		goto fw_request_fail;
-	}
-	info->fw_data = (unsigned char *)tsp_fw->data;
-
-	need_update = ts_check_need_upgrade(info, cap->fw_version,
-		cap->fw_minor_version, cap->reg_data_version, cap->hw_id);
-	if (!need_update) {
-		if (!crc_check(info))
-			need_update = true;
-	}
-
-	if (need_update == true || force_update == true) {
-#ifdef TCLM_CONCEPT
-		ret = sec_tclm_get_nvm_all(info->tdata);
-		if (ret < 0) {
-			input_info(true, &info->client->dev, "%s: sec_tclm_get_nvm_all error \n", __func__);
-		}
-		input_info(true, &info->client->dev, "%s: tune_fix_ver [%04X] afe_base [%04X]\n",
-			__func__, info->tdata->nvdata.tune_fix_ver, info->tdata->afe_base);
-
-		if (((info->tdata->nvdata.tune_fix_ver == 0xffff)||(info->tdata->afe_base > info->tdata->nvdata.tune_fix_ver))
-				&& (info->tdata->tclm_level > TCLM_LEVEL_CLEAR_NV)) {
-			/* tune version up case */
-			sec_tclm_root_of_cal(info->tdata, CALPOSITION_TUNEUP);
-			restore_cal = 1;
-		} else if (info->tdata->tclm_level == TCLM_LEVEL_CLEAR_NV) {
-			/* firmup case */
-			sec_tclm_root_of_cal(info->tdata, CALPOSITION_FIRMUP);
-			restore_cal = 1;
-		}
-#endif
-
-		if (!ts_upgrade_firmware(info, info->fw_data, cap->ic_fw_size)) {
-			ret = -EIO;
-			goto fw_request_fail;
-		}
-
-#ifdef TCLM_CONCEPT
-		if (restore_cal == 1) {
-			input_err(true, &info->client->dev, "%s: RUN OFFSET CALIBRATION\n", __func__);
-			ret = sec_execute_tclm_package(info->tdata, 0);
-			if (ret < 0) {
-				input_err(true, &info->client->dev, "%s: sec_execute_tclm_package fail\n", __func__);
-				goto fw_request_fail;
-		}
-		}
-
-		sec_tclm_root_of_cal(info->tdata, CALPOSITION_NONE);
-#endif
-
-		ret = ic_version_check(info);
-		if (ret < 0)
-			goto fw_request_fail;
-	}
-
-	if (read_data(info->client, BT532_EEPROM_INFO,
-					(u8 *)&chip_eeprom_info, 2) < 0){
-		ret = -1;
-		goto fw_request_fail;
-	}
-
-#ifndef TCLM_CONCEPT
-	if (zinitix_bit_test(chip_eeprom_info, 0)) /* hw calibration bit*/
-	{
-		if(ts_hw_calibration(info) == false){
-			ret = -1;
-			goto fw_request_fail;
-		}
-	}
-#endif
-
-fw_request_fail:
-	info->fw_data = NULL;
-	if (tsp_fw)
-		release_firmware(tsp_fw);
 	return ret;
 }
 
@@ -3222,26 +3062,33 @@ static int ts_set_self_sat_touchmode(u16 value)
 #if defined(SEC_FACTORY_TEST)
 static int ts_upgrade_sequence(struct bt532_ts_info *info, const u8 *firmware_data, int restore_cal)
 {
-	int ret = 0;
-	disable_irq(misc_info->irq);
-	down(&misc_info->work_lock);
-	misc_info->work_state = UPGRADE;
+	int ret;
+
+	disable_irq(info->irq);
+	down(&info->work_lock);
+	if (READ_ONCE(info->stopping) || info->work_state != NOTHING) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+	info->work_state = UPGRADE;
 
 #if ESD_TIMER_INTERVAL
-	esd_timer_stop(misc_info);
+	esd_timer_stop(info);
 #endif
-	clear_report_data(misc_info);
+	clear_report_data(info);
 
-	input_info(true, &misc_info->client->dev, "start upgrade firmware\n");
-	if (ts_upgrade_firmware(misc_info,
+	input_info(true, &info->client->dev, "start upgrade firmware\n");
+	if (ts_upgrade_firmware(info,
 		firmware_data,
-		misc_info->cap_info.ic_fw_size) == false) {
-		ret = -1;
+		info->cap_info.ic_fw_size) == false) {
+		ret = -EIO;
 		goto out;
 	}
 
-	if (ic_version_check(misc_info) < 0)
-			input_err(true, &misc_info->client->dev, "%s: failed ic version check\n", __func__);
+	ret = ic_version_check(info);
+	if (ret < 0)
+		goto out;
+	ret = 0;
 
 #ifdef TCLM_CONCEPT
 	if (restore_cal == 1) {
@@ -3249,32 +3096,33 @@ static int ts_upgrade_sequence(struct bt532_ts_info *info, const u8 *firmware_da
 		ret = sec_execute_tclm_package(info->tdata, 0);
 		if (ret < 0) {
 			input_err(true, &info->client->dev, "%s: sec_execute_tclm_package fail\n", __func__);
-			return -EIO;
+			goto out;
 		}
 	}
 #else
-	if (ts_hw_calibration(misc_info) == false) {
-		ret = -1;
+	if (ts_hw_calibration(info) == false) {
+		ret = -EIO;
 		goto out;
 	}
 #endif
 
-	if (mini_init_touch(misc_info) == false) {
-		ret = -1;
+	if (mini_init_touch(info) == false) {
+		ret = -EIO;
 		goto out;
 
 	}
 
 #if ESD_TIMER_INTERVAL
-	esd_timer_start(CHECK_ESD_TIMER, misc_info);
+	esd_timer_start(CHECK_ESD_TIMER, info);
 #if defined(TSP_VERBOSE_DEBUG)
-	input_info(true, &misc_info->client->dev, "Started esd timer\n");
+	input_info(true, &info->client->dev, "Started esd timer\n");
 #endif
 #endif
 out:
-	enable_irq(misc_info->irq);
-	misc_info->work_state = NOTHING;
-	up(&misc_info->work_lock);
+	info->work_state = NOTHING;
+out_unlock:
+	up(&info->work_lock);
+	enable_irq(info->irq);
 	return ret;
 }
 #endif
@@ -3291,12 +3139,12 @@ static void fw_update(void *device_data)
 	if (sec->cmd_param[0] != BUILT_IN)
 		goto out;
 
-	ret = request_firmware(&fw, info->pdata->firmware_name, dev);
+	ret = request_firmware_direct(&fw, info->pdata->firmware_name, dev);
 	if (ret)
 		goto out;
 
 	if (fw->size == info->cap_info.ic_fw_size)
-		ret = ts_upgrade_sequence(info, (u8 *)fw->data, 0);
+		ret = ts_upgrade_sequence(info, fw->data, 0);
 	else
 		ret = -EINVAL;
 	release_firmware(fw);
@@ -9504,7 +9352,6 @@ static int bt532_ts_probe(struct i2c_client *client,
 	struct device_node *np = client->dev.of_node;
 	int ret = 0;
 	int i;
-	bool force_update = false;
 #if (!defined(CONFIG_EXYNOS_DECON_MDNIE_LITE) && defined(CONFIG_FB_MSM_MDSS_SAMSUNG))
 	int lcdtype = 0;
 #endif
@@ -9663,18 +9510,13 @@ static int bt532_ts_probe(struct i2c_client *client,
 	sema_init(&info->work_lock, 1);
 
 	ret = ic_version_check(info);
-	if (ret < 0) {
-		input_err(true, &info->client->dev,
-			"%s: fail version check", __func__);
-		force_update = true;
-	}
+	if (ret < 0)
+		goto err_firmware_check;
 
-	ret = fw_update_work(info, force_update);
-	if (ret < 0) {
-		ret = -EPERM;
-		input_err(true, &info->client->dev,
-			"%s: fail update_work", __func__);
-		goto err_fw_update;
+	/* Boot uses the firmware and calibration already on the controller. */
+	if (!crc_check(info)) {
+		ret = -EIO;
+		goto err_firmware_check;
 	}
 
 	if(pdata->support_touchkey){
@@ -9813,8 +9655,12 @@ static int bt532_ts_probe(struct i2c_client *client,
 	if (info->register_cb)
 		info->register_cb(&info->callbacks);
 #ifdef CONFIG_VBUS_NOTIFIER
-	vbus_notifier_register(&info->vbus_nb, tsp_vbus_notification,
-				VBUS_NOTIFY_DEV_CHARGER);
+	ret = vbus_notifier_register(&info->vbus_nb, tsp_vbus_notification,
+				     VBUS_NOTIFY_DEV_CHARGER);
+	if (ret)
+		dev_warn(&client->dev, "failed to register VBUS notifier: %d\n", ret);
+	else
+		info->vbus_registered = true;
 #endif
 
 	if(pdata->support_lpm_mode){
@@ -9850,7 +9696,7 @@ error_gpio_irq:
 err_init_touch:
 err_input_proximity_register_device:
 err_input_register_device:
-err_fw_update:
+err_firmware_check:
 #if ESD_TIMER_INTERVAL
 	WRITE_ONCE(info->stopping, true);
 	esd_timer_stop(info);
@@ -9888,6 +9734,13 @@ static int bt532_ts_remove(struct i2c_client *client)
 	disable_irq(info->irq);
 	WRITE_ONCE(info->stopping, true);
 	cancel_delayed_work_sync(&info->work_read_info);
+
+#ifdef CONFIG_VBUS_NOTIFIER
+	if (info->vbus_registered)
+		vbus_notifier_unregister(&info->vbus_nb);
+#endif
+	if (info->pdata->support_lpm_mode)
+		device_init_wakeup(&client->dev, false);
 
 #if ESD_TIMER_INTERVAL
 	esd_timer_stop(info);

@@ -55,6 +55,7 @@ struct m20_tmu_zone {
 	unsigned int max_khz[M20_TMU_MAX_TRIPS];
 	unsigned int cpu;
 	bool ect;
+	bool of_cooling;
 };
 
 struct m20_tmu {
@@ -133,14 +134,21 @@ static int m20_tmu_trip_hyst(struct thermal_zone_device *tz, int trip, int *hyst
 static bool m20_tmu_cooling_matches(struct thermal_zone_device *tz,
 				    struct thermal_cooling_device *cdev)
 {
+	struct m20_tmu_zone *zone = tz->devdata;
 	const char *name;
 
-	if (!strcmp(tz->type, "BIG"))
+	if (!strcmp(tz->type, "G3D"))
+		name = "thermal-gpufreq-0";
+	else if (zone->of_cooling) {
+		struct device_node *cpu = of_get_cpu_node(zone->cpu, NULL);
+		bool match = cpu && cdev->np == cpu;
+
+		of_node_put(cpu);
+		return match;
+	} else if (!strcmp(tz->type, "BIG"))
 		name = "thermal-cpufreq-0";
-	else if (!strcmp(tz->type, "LITTLE"))
-		name = "thermal-cpufreq-1";
 	else
-		name = "thermal-gpufreq-0";	/* m20 GPU devfreq max-freq cooling */
+		name = "thermal-cpufreq-1";
 	return !strcmp(cdev->type, name);
 }
 
@@ -329,12 +337,15 @@ static int exynos7885_tmu_init_sensor(struct platform_device *pdev,
 	return 0;
 }
 
-static int m20_tmu_probe(struct platform_device *pdev)
+static int exynos7885_tmu_probe(struct platform_device *pdev)
 {
 	static const char * const names[] = { "BIG", "LITTLE", "G3D" };
 	struct m20_tmu *tmu;
+	bool of_cooling;
 	int i, ret;
 
+	of_cooling = of_device_is_compatible(pdev->dev.of_node,
+					     "samsung,exynos7885-tmu-bank");
 	tmu = devm_kzalloc(&pdev->dev, sizeof(*tmu), GFP_KERNEL);
 	if (!tmu)
 		return -ENOMEM;
@@ -345,6 +356,7 @@ static int m20_tmu_probe(struct platform_device *pdev)
 	}
 	for (i = 0; i < ARRAY_SIZE(tmu->zones); i++) {
 		tmu->zdata[i].sensor = &tmu->sensors[i == 2];
+		tmu->zdata[i].of_cooling = of_cooling;
 		m20_tmu_zone_setup(&pdev->dev, &tmu->zdata[i], names[i]);
 		tmu->zones[i] = thermal_zone_device_register(names[i],
 			tmu->zdata[i].ntrips, 0, &tmu->zdata[i], &m20_tmu_ops,
@@ -363,7 +375,7 @@ unregister:
 	return ret;
 }
 
-static int m20_tmu_remove(struct platform_device *pdev)
+static int exynos7885_tmu_remove(struct platform_device *pdev)
 {
 	struct m20_tmu *tmu = platform_get_drvdata(pdev);
 	int i;
@@ -372,57 +384,6 @@ static int m20_tmu_remove(struct platform_device *pdev)
 		thermal_zone_device_unregister(tmu->zones[i]);
 	/* Leave hardware overtemperature protection running. */
 	return 0;
-}
-
-static const struct thermal_zone_of_device_ops exynos7885_tmu_bank_ops = {
-	.get_temp = exynos7885_tmu_read_temp,
-};
-
-static int exynos7885_tmu_bank_probe(struct platform_device *pdev)
-{
-	struct device *dev = &pdev->dev;
-	struct exynos7885_tmu_sensor *sensors;
-	struct thermal_zone_device *tz;
-	static const u8 zone_to_sensor[] = { 0, 0, 1 };
-	unsigned int i;
-	int ret;
-
-	sensors = devm_kcalloc(dev, 2, sizeof(*sensors), GFP_KERNEL);
-	if (!sensors)
-		return -ENOMEM;
-
-	for (i = 0; i < 2; i++) {
-		ret = exynos7885_tmu_init_sensor(pdev, &sensors[i], i);
-		if (ret)
-			return dev_err_probe(dev, ret, "failed to initialize TMU %u\n", i);
-	}
-
-	/* BIG and LITTLE share one MMIO sensor, while G3D has its own. */
-	for (i = 0; i < ARRAY_SIZE(zone_to_sensor); i++) {
-		tz = devm_thermal_zone_of_sensor_register(dev, i,
-				&sensors[zone_to_sensor[i]], &exynos7885_tmu_bank_ops);
-		if (IS_ERR(tz))
-			return dev_err_probe(dev, PTR_ERR(tz),
-					     "failed to register TMU zone %u\n", i);
-	}
-
-	return 0;
-}
-
-static int exynos7885_tmu_probe(struct platform_device *pdev)
-{
-	if (of_device_is_compatible(pdev->dev.of_node, "samsung,exynos7885-tmu-bank"))
-		return exynos7885_tmu_bank_probe(pdev);
-
-	return m20_tmu_probe(pdev);
-}
-
-static int exynos7885_tmu_remove(struct platform_device *pdev)
-{
-	if (!platform_get_drvdata(pdev))
-		return 0; /* DT sensor registrations are device-managed. */
-
-	return m20_tmu_remove(pdev);
 }
 
 static const struct of_device_id m20_tmu_match[] = {

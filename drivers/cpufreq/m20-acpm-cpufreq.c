@@ -24,6 +24,7 @@
 #include <soc/samsung/acpm_dvfs.h>
 
 #define M20_MAX_LEVELS	32
+#define WISDOM_MAX_MIF_ROWS	16
 
 /* 4.4 M20 DT cpufreq/domain@N/dm-constraints/mif-perf: {cpu kHz, MIF kHz}. */
 static const unsigned int m20_mif_cl1[][2] = {
@@ -49,6 +50,7 @@ struct m20_cluster {
 	unsigned int mif_len;
 	unsigned int first_cpu, last_cpu;
 	unsigned int min_khz, max_khz;
+	unsigned int board_max_khz;
 	const char *ect_name;
 	struct cpufreq_frequency_table *table;
 	/* 4.4 interactive-governor compatibility (powerhint.json, init rc). */
@@ -98,6 +100,8 @@ static int m20_build_table(struct m20_cluster *cl)
 	i = exynos_acpm_get_max_khz(cl->ect_name);
 	if (i > 0)
 		cl->max_khz = i;
+	if (cl->board_max_khz)
+		cl->max_khz = min(cl->max_khz, cl->board_max_khz);
 	levels = exynos_acpm_get_rate_table(cl->dom, rates, ARRAY_SIZE(rates));
 	if (levels <= 0)
 		return levels ? levels : -ENODATA;
@@ -376,26 +380,93 @@ static struct cpufreq_driver m20_cpufreq_driver = {
 	.attr		= cpufreq_generic_attr,
 };
 
-static void m20_register_cooling(unsigned int cpu)
+static unsigned int wisdom_mif_tables[ARRAY_SIZE(m20_clusters)][WISDOM_MAX_MIF_ROWS][2];
+
+static int __init wisdom_read_cpu_limits(struct device_node *root)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(m20_clusters); i++) {
+		struct m20_cluster *cl = &m20_clusters[i];
+		struct device_node *domain, *constraints, *mif;
+		u32 cal_id;
+		int count, ret;
+
+		for_each_available_child_of_node(root, domain) {
+			if (!of_property_read_u32(domain, "cal-id", &cal_id) &&
+			    cal_id == (0x0b040000 | cl->dom))
+				break;
+		}
+		if (!domain)
+			return -EINVAL;
+		ret = of_property_read_u32(domain, "min-freq", &cl->min_khz);
+		if (ret || !cl->min_khz) {
+			of_node_put(domain);
+			return -EINVAL;
+		}
+		if (of_find_property(domain, "max-freq", NULL) &&
+		    (of_property_read_u32(domain, "max-freq", &cl->board_max_khz) ||
+		     cl->board_max_khz < cl->min_khz)) {
+			of_node_put(domain);
+			return -EINVAL;
+		}
+
+		constraints = of_get_child_by_name(domain, "dm-constraints");
+		of_node_put(domain);
+		mif = of_get_child_by_name(constraints, "mif-perf");
+		of_node_put(constraints);
+		if (!mif)
+			return -EINVAL;
+
+		count = of_property_count_u32_elems(mif, "table");
+		if (count <= 0 || count % 2 || count > 2 * WISDOM_MAX_MIF_ROWS) {
+			of_node_put(mif);
+			return -EINVAL;
+		}
+		ret = of_property_read_u32_array(mif, "table",
+						 &wisdom_mif_tables[i][0][0], count);
+		of_node_put(mif);
+		if (ret)
+			return ret;
+		cl->mif_len = count / 2;
+		cl->mif = wisdom_mif_tables[i];
+	}
+	return 0;
+}
+
+static void m20_register_cooling(unsigned int cpu, bool of_bindings)
 {
 	struct cpufreq_policy *policy = cpufreq_cpu_get(cpu);
 	struct thermal_cooling_device *cdev;
 
 	if (!policy)
 		return;
-	cdev = cpufreq_cooling_register(policy);
-	if (IS_ERR(cdev))
-		pr_err("m20-cpufreq: cooling for cpu%u failed: %ld\n",
-		       cpu, PTR_ERR(cdev));
+	cdev = of_bindings ? of_cpufreq_cooling_register(policy) :
+			    cpufreq_cooling_register(policy);
+	if (IS_ERR_OR_NULL(cdev))
+		pr_err("exynos acpm cpufreq: cooling for cpu%u failed: %ld\n",
+		       cpu, cdev ? PTR_ERR(cdev) : -ENODEV);
 	cpufreq_cpu_put(policy);
 }
 
 static int __init m20_cpufreq_register(void)
 {
+	struct device_node *wisdom;
+	bool of_bindings;
 	int ret;
 
-	if (!of_machine_is_compatible("samsung,exynos7904"))
+	wisdom = of_find_compatible_node(NULL, NULL, "samsung,wisdom-acpm-cpufreq");
+	of_bindings = !!wisdom;
+	if (wisdom) {
+		ret = wisdom_read_cpu_limits(wisdom);
+		of_node_put(wisdom);
+		if (ret) {
+			pr_err("wisdom: invalid ACPM CPU limits: %d\n", ret);
+			return ret;
+		}
+	} else if (!of_machine_is_compatible("samsung,exynos7904")) {
 		return 0;
+	}
 	/* acpm_dvfs set and acknowledged both boot OPPs if it is ready. */
 	if (!exynos_acpm_get_rate(2) || !exynos_acpm_get_rate(3)) {
 		pr_err("m20-cpufreq: ACPM DVFS not ready, no cpufreq\n");
@@ -420,8 +491,8 @@ static int __init m20_cpufreq_register(void)
 		}
 	}
 	/* Same names as before for the TMU zones: BIG first, then LITTLE. */
-	m20_register_cooling(6);
-	m20_register_cooling(0);
+	m20_register_cooling(6, of_bindings);
+	m20_register_cooling(0, of_bindings);
 	return 0;
 }
 late_initcall_sync(m20_cpufreq_register);

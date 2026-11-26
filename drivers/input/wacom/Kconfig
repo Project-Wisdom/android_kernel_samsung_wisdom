@@ -1,0 +1,10 @@
+config INPUT_WACOM
+	bool "Samsung Wacom W9019 EMR pen"
+	depends on I2C=y
+	select EPEN_WACOM_W9019
+	help
+	  Enable the Samsung Wacom driver for the I2C W9019 digitizer in
+	  Wisdom. This includes the pen input and firmware protocol.
+
+config EPEN_WACOM_W9019
+	bool

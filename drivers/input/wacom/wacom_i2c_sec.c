@@ -92,7 +92,7 @@ static ssize_t epen_firmware_update_store(struct device *dev,
 		return -EINVAL;
 	}
 
-	ret = wacom_fw_update(wac_i2c, fw_update_way, true);
+	ret = wacom_fw_update(wac_i2c, fw_update_way);
 	return ret < 0 ? ret : count;
 }
 

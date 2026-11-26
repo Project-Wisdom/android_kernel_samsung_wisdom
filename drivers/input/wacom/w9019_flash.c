@@ -13,6 +13,7 @@
 
 #include <linux/kernel.h>
 #include <linux/i2c.h>
+#include <linux/jiffies.h>
 #include <linux/delay.h>
 #include <linux/slab.h>
 
@@ -200,24 +201,19 @@ static bool flash_blver_w9014(struct wacom_i2c *wac_i2c, int *blver)
 	bRet = wacom_i2c_set_feature(wac_i2c, REPORT_ID_1, len, command, COMM_REG, DATA_REG);
 	if (!bRet) {
 		printk("%s failed to set feature1\n", __func__);
-		return -EXIT_FAIL_SEND_QUERY_COMMAND;
+		return false;
 	}
 
 	bRet = wacom_i2c_get_feature(wac_i2c, REPORT_ID_2, RSP_SIZE, response, COMM_REG, DATA_REG, (10 * 1000));
 	if (!bRet) {
 		printk("%s 2 failed to set feature\n", __func__);
-		return -EXIT_FAIL_SEND_QUERY_COMMAND;
+		return false;
 	}
 
-	if ( (response[3] != BOOT_CMD) ||
+	if ( (response[3] != BOOT_BLVER) ||
 	     (response[4] != ECH) ) {
 		printk("%s res3:%x res4:%x \n", __func__, response[3], response[4]);
-		return -EXIT_FAIL_SEND_QUERY_COMMAND;
-	}
-
-	if (response[5] != QUERY_RSP) {
-		printk("%s res5:%x \n", __func__, response[5]);
-		return -EXIT_FAIL_SEND_QUERY_COMMAND;
+		return false;
 	}
 
 	*blver = (int)response[5];
@@ -239,19 +235,19 @@ static bool flash_mputype_w9014(struct wacom_i2c *wac_i2c, int* pMpuType)
 	bRet = wacom_i2c_set_feature(wac_i2c, REPORT_ID_1, len, command, COMM_REG, DATA_REG);
 	if (!bRet) {
 		printk("%s failed to set feature \n", __func__);
-		return -EXIT_FAIL_SEND_QUERY_COMMAND;
+		return false;
 	}
 
 	bRet = wacom_i2c_get_feature(wac_i2c, REPORT_ID_2, RSP_SIZE, response, COMM_REG, DATA_REG, (10 * 1000));
 	if (!bRet) {
 		printk("%s failed to get feature \n", __func__);
-		return -EXIT_FAIL_SEND_QUERY_COMMAND;
+		return false;
 	}
 
 	if ( (response[3] != MPU_CMD) ||
 	     (response[4] != ECH) ) {
 		printk("%s res3:%x res4:%x \n", __func__, response[3], response[4]);
-		return -EXIT_FAIL_SEND_QUERY_COMMAND;
+		return false;
 	}
 
 	*pMpuType = (int)response[5];
@@ -271,19 +267,43 @@ static bool flash_end_w9014(struct wacom_i2c *wac_i2c)
 	bRet = wacom_i2c_set_feature(wac_i2c, REPORT_ID_1, len, command, COMM_REG, DATA_REG);
 	if (!bRet) {
 		printk("%s failed to set feature 1\n", __func__);
-		return -EXIT_FAIL_SEND_QUERY_COMMAND;
+		return false;
 	}
 
 	return true;
 }
 
 
+#define W9019_FLASH_TIMEOUT_MS	2000
+
+static bool w9019_flash_wait(struct wacom_i2c *wac_i2c, u8 command,
+			    u8 echo, unsigned int poll_us)
+{
+	unsigned long deadline = jiffies + msecs_to_jiffies(W9019_FLASH_TIMEOUT_MS);
+	u8 response[BOOT_RSP_SIZE];
+
+	do {
+		if (!wacom_i2c_get_feature(wac_i2c, REPORT_ID_2, sizeof(response),
+					   response, COMM_REG, DATA_REG, poll_us))
+			return false;
+		if (response[3] != command || response[4] != echo)
+			return false;
+		if (response[5] != 0xff)
+			return response[5] == ACK;
+		if (!poll_us)
+			msleep(200);
+	} while (time_before(jiffies, deadline));
+
+	dev_err(&wac_i2c->client->dev, "W9019 timed out on flash command %#x\n",
+		command);
+	return false;
+}
+
 #ifdef PARTIAL_ERASE
 static bool erase_datamem(struct wacom_i2c *wac_i2c)
 {
 	bool bRet = false;
 	u8 command[CMD_SIZE];
-	u8 response[BOOT_RSP_SIZE];
 	unsigned char sum = 0;
 	unsigned char cmd_chksum;
 	int ECH, j;
@@ -307,35 +327,18 @@ static bool erase_datamem(struct wacom_i2c *wac_i2c)
 	bRet = wacom_i2c_set_feature(wac_i2c, REPORT_ID_1, len, command, COMM_REG, DATA_REG);
 	if (!bRet) {
 		printk("epen - %s failed to set feature 1 \n", __func__);
-		return -EXIT_FAIL_SEND_QUERY_COMMAND;
+		return false;
 	}
 
 	udelay(50);
 
-	do {
-
-		bRet = wacom_i2c_get_feature(wac_i2c, REPORT_ID_2, BOOT_RSP_SIZE, response, COMM_REG, DATA_REG, 50);
-		if (!bRet) {
-			printk("%s failed to get feature \n", __func__);
-			return -EXIT_FAIL_SEND_QUERY_COMMAND;
-		}
-		if ((response[3] != 0x0e || response[4] != ECH) || (response[5] != 0xff && response[5] != 0x00)) {
-			printk("epen - %s failing resp3: %x resp4: %x resp5: %x \n",
-				__func__, response[3], response[4], response[5]);
-			return false;
-		}
-
-	} while (response[3] == 0x0e && response[4] == ECH && response[5] == 0xff);
-
-
-	return true;
+	return w9019_flash_wait(wac_i2c, BOOT_ERASE_DATAMEM, ECH, 50);
 }
 
 static bool erase_codemem(struct wacom_i2c *wac_i2c, int *eraseBlock, int num)
 {
 	bool bRet = false;
 	u8 command[CMD_SIZE];
-	u8 response[BOOT_RSP_SIZE];
 	unsigned char sum = 0;
 	unsigned char cmd_chksum;
 	int ECH, len = 0;
@@ -363,25 +366,13 @@ static bool erase_codemem(struct wacom_i2c *wac_i2c, int *eraseBlock, int num)
 		bRet = wacom_i2c_set_feature(wac_i2c, REPORT_ID_1, len, command, COMM_REG, DATA_REG);
 		if (!bRet) {
 			printk("epen - %s failed to set feature \n", __func__);
-			return -EXIT_FAIL_SEND_QUERY_COMMAND;
+			return false;
 		}
 
 		udelay(50);
 
-		do {
-
-			bRet = wacom_i2c_get_feature(wac_i2c, REPORT_ID_2, BOOT_RSP_SIZE, response, COMM_REG, DATA_REG, 50);
-			if (!bRet) {
-				printk("epen - %s failed to get feature \n", __func__);
-				return -EXIT_FAIL_SEND_QUERY_COMMAND;
-			}
-			if ((response[3] != 0x00 || response[4] != ECH) || (response[5] != 0xff && response[5] != 0x00)) {
-				printk("epen - %s failing resp3: %x resp4: %x resp5: %x \n",
-						__func__, response[3], response[4], response[5]);
-				return false;
-			}
-
-		} while (response[3] == 0x00 && response[4] == ECH && response[5] == 0xff);
+		if (!w9019_flash_wait(wac_i2c, BOOT_ERASE_FLASH, ECH, 50))
+			return false;
 	}
 
 	return true;
@@ -410,7 +401,6 @@ static bool flash_erase_all(struct wacom_i2c *wac_i2c)
 {
 	bool bRet = false;
 	u8 command[BOOT_CMD_SIZE];
-	u8 response[BOOT_RSP_SIZE];
 	int i, len = 0;
 	int ECH, sum = 0;
 
@@ -430,29 +420,10 @@ static bool flash_erase_all(struct wacom_i2c *wac_i2c)
 	bRet = wacom_i2c_set_feature(wac_i2c, REPORT_ID_1, len, command, COMM_REG, DATA_REG);
 	if (!bRet) {
 		printk("%s failed to set feature \n", __func__);
-		return -EXIT_FAIL_SEND_QUERY_COMMAND;
+		return false;
 	}
 
-	do {
-
-
-		bRet = wacom_i2c_get_feature(wac_i2c, REPORT_ID_2, BOOT_RSP_SIZE, response, COMM_REG, DATA_REG, 0);
-		if (!bRet) {
-			printk("%s failed to set feature \n", __func__);
-			return -EXIT_FAIL_SEND_QUERY_COMMAND;
-		}
-		if (!(response[3] & 0x10) || !(response[4] & ECH) ||
-		    (!(response[5] & 0xff) && response[5] & 0x00)) {
-			printk("%s failing 4 resp1: %x resp2: %x resp3: %x \n",
-			       __func__, response[3], response[4], response[5]);
-			return false;
-		}
-
-		mdelay(200);
-
-	} while(response[3] == 0x10 && response[4] == ECH && response[5] == 0xff);
-
-	return true;
+	return w9019_flash_wait(wac_i2c, 0x10, ECH, 0);
 }
 #endif
 
@@ -496,7 +467,7 @@ static bool flash_write_block_w9014(struct wacom_i2c *wac_i2c, char *flash_data,
 	bRet = wacom_i2c_set_feature(wac_i2c, REPORT_ID_1, (BOOT_CMD_SIZE + 4 - 8), command, COMM_REG, DATA_REG);
 	if (!bRet) {
 		printk("%s failed to set feature \n", __func__);
-		return -EXIT_FAIL_SEND_QUERY_COMMAND;
+		return false;
 	}
 
 	udelay(50);
@@ -507,51 +478,30 @@ static bool flash_write_block_w9014(struct wacom_i2c *wac_i2c, char *flash_data,
 static bool flash_write_w9014(struct wacom_i2c *wac_i2c, unsigned char *flash_data,
 			      unsigned long start_address, unsigned long *max_address)
 {
-	bool bRet = false;
 	u8 command_id = 0;
-	u8 response[BOOT_RSP_SIZE];
-	int i, j, ECH = 0, ECH_len = 0;
-	int ECH_ARRAY[3];
-	unsigned long ulAddress;
+	int echoes[3];
+	unsigned int queued = 0;
+	unsigned long address;
+	int echo, i;
 
-	j = 0;
-	for (ulAddress = start_address; ulAddress < *max_address; ulAddress += FLASH_BLOCK_SIZE) {
-		for (i = 0; i < FLASH_BLOCK_SIZE; i++) {
-			if (flash_data[ulAddress+i] != 0xFF)
-				break;
-		}
-		if (i == (FLASH_BLOCK_SIZE))
+	for (address = start_address; address < *max_address;
+	     address += FLASH_BLOCK_SIZE) {
+		if (!memchr_inv(flash_data + address, 0xff, FLASH_BLOCK_SIZE))
 			continue;
-
-		/* for debug */
-		//printk(KERN_DEBUG"epen:write data %#x\n", (unsigned int)ulAddress);
-
-		bRet = flash_write_block_w9014(wac_i2c, flash_data, ulAddress, &command_id, &ECH);
-		if(!bRet)
+		if (!flash_write_block_w9014(wac_i2c, flash_data, address,
+					      &command_id, &echo))
 			return false;
-		if (ECH_len == 3)
-			ECH_len = 0;
-
-		ECH_ARRAY[ECH_len++] = ECH;
-		if (ECH_len == 3) {
-			for (j = 0; j < 3; j++) {
-				do {
-
-					bRet = wacom_i2c_get_feature(wac_i2c, REPORT_ID_2, BOOT_RSP_SIZE, response, COMM_REG, DATA_REG, 50);
-					if (!bRet) {
-						printk("%s failed to set feature \n", __func__);
-						return -EXIT_FAIL_SEND_QUERY_COMMAND;
-					}
-
-					if ((response[3] != 0x01 || response[4] != ECH_ARRAY[j]) || (response[5] != 0xff && response[5] != 0x00)) {
-						printk("%s mismatched echo array \n", __func__);
-//						printk("addr: %x res:%x \n", ulAddress, response[5]);
-						return false;
-					}
-				} while (response[3] == 0x01 && response[4] == ECH_ARRAY[j] && response[5] == 0xff);
-			}
+		echoes[queued++] = echo;
+		if (queued == ARRAY_SIZE(echoes)) {
+			for (i = 0; i < queued; i++)
+				if (!w9019_flash_wait(wac_i2c, BOOT_WRITE_FLASH, echoes[i], 50))
+					return false;
+			queued = 0;
 		}
 	}
+	for (i = 0; i < queued; i++)
+		if (!w9019_flash_wait(wac_i2c, BOOT_WRITE_FLASH, echoes[i], 50))
+			return false;
 	return true;
 }
 
@@ -633,7 +583,7 @@ int wacom_i2c_flash_w9014(struct wacom_i2c *wac_i2c, unsigned char *fw_data)
 		goto fail;
 	}
 
-	printk("epen : %s write and verify completed \n", __func__);
+	printk("epen : %s programming complete \n", __func__);
 	result = EXIT_OK;
 
  fail:
@@ -656,10 +606,9 @@ int wacom_i2c_flash(struct wacom_i2c *wac_i2c)
 
 	ret = wacom_flash_cmd(wac_i2c);
 	if (ret < 0) {
-		printk(KERN_NOTICE"epen:%s cannot send flash command \n", __func__);
+		dev_dbg(&wac_i2c->client->dev,
+			"flash command failed, checking GPIO-selected boot mode: %d\n", ret);
 	}
-
-	printk(KERN_NOTICE"epen:%s pass wacom_flash_cmd \n", __func__);
 
 	ret = flash_query_w9014(wac_i2c);
 	if(ret < 0) {

@@ -202,10 +202,10 @@ enum {
 struct fw_image {
 	u8 hdr_ver;
 	u8 hdr_len;
-	u16 fw_ver1;
-	u16 fw_ver2;
-	u16 fw_ver3;
-	u32 fw_len;
+	__le16 fw_ver1;
+	__le16 fw_ver2;
+	__le16 fw_ver3;
+	__le32 fw_len;
 	u8 checksum[5];
 	u8 alignment_dummy[3];
 	u8 data[0];
@@ -244,12 +244,17 @@ struct wacom_i2c {
 	struct wake_lock fw_wakelock;
 	struct device *dev;
 	struct notifier_block typec_nb;
+	bool typec_registered;
+	unsigned int typec_register_attempts;
 	struct delayed_work typec_nb_reg_work;
 	struct delayed_work usb_typec_work;
 	u8 dp_connect_state;
 	u8 dp_connect_cmd;
 	int irq;
 	int irq_pdct;
+	bool irq_disabled;
+	bool pdct_irq_disabled;
+	unsigned int irq_wake_depth;
 	int pen_pdct;
 	int pen_prox;
 	int pen_pressed;
@@ -261,6 +266,7 @@ struct wacom_i2c {
 	int soft_key_pressed[2];
 	struct delayed_work pen_insert_dwork;
 	bool checksum_result;
+	struct wacom_features features;
 	struct wacom_features *wac_feature;
 	struct wacom_g5_platform_data *pdata;
 	struct delayed_work resume_work;
@@ -274,7 +280,10 @@ struct wacom_i2c {
 	struct notifier_block fb_notifier;
 	bool fb_notifier_registered;
 #endif
+	struct regulator *vddo;
+	ktime_t power_off_time;
 	bool power_enable;
+	bool stopping;
 	struct completion resume_done;
 	struct wake_lock wakelock;
 	bool pm_suspend;
@@ -294,12 +303,9 @@ struct wacom_i2c {
 #endif
 	struct work_struct update_work;
 	const struct firmware *firm_data;
-	struct fw_image *fw_img;
 	u8 *fw_data;
 	u32 fw_ver_file;
 	char fw_chksum[5];
-	u8 fw_update_way;
-	bool do_crc_check;
 	bool keyboard_cover_mode;
 	bool keyboard_area;
 	int virtual_tracking;
@@ -323,7 +329,7 @@ int wacom_get_irq_state(struct wacom_i2c *);
 void wacom_wakeup_sequence(struct wacom_i2c *);
 void wacom_sleep_sequence(struct wacom_i2c *);
 
-int wacom_fw_update(struct wacom_i2c *, u8 fw_update_way, bool bforced);
+int wacom_fw_update(struct wacom_i2c *, u8 fw_update_way);
 int wacom_i2c_flash(struct wacom_i2c *);
 
 void wacom_enable_irq(struct wacom_i2c *, bool enable);

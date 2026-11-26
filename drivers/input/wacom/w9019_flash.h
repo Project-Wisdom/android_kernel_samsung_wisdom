@@ -38,7 +38,7 @@
 #define MPU_W9019		0x43
 
 #define FLASH_BLOCK_SIZE	64
-#define DATA_SIZE		(65536 * 2)
+#define W9019_FW_SIZE		0x20000
 #define BLOCK_NUM		127
 #define W9014_START_ADDR	0x2000
 #define W9014_END_ADDR		0x1ffff

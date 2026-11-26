@@ -36,25 +36,16 @@
 #endif
 
 #include "wacom.h"
+#include "w9019_flash.h"
 
 #define COM_QUERY_RETRY		3
 #define WACOM_I2C_RETRY		3
 
-static struct wacom_features wacom_feature_EMR = {
+static const struct wacom_features wacom_feature_EMR = {
 	.comstat = COM_QUERY,
 	.fw_version = 0x0,
 	.update_status = FW_UPDATE_PASS,
 };
-
-struct wacom_i2c *wacom_get_drv_data(void *data)
-{
-	static void *drv_data;
-
-	if (unlikely(data))
-		drv_data = data;
-
-	return (struct wacom_i2c *)drv_data;
-}
 
 int coordc;
 
@@ -245,13 +236,12 @@ int wacom_i2c_query(struct wacom_i2c *wac_i2c)
 		   query[5], query[6], query[7],  query[8], query[9], query[10],
 		   query[11], query[12], query[13], query[14]);
 
-	if (ret < 0) {
-		input_err(true, &client->dev, "%s: failed to read query\n",
+	if (i == COM_QUERY_RETRY) {
+		input_err(true, &client->dev, "%s: invalid controller response\n",
 			  __func__);
 		wac_feature->fw_version = 0;
 		wac_i2c->query_status = false;
-
-		return ret;
+		return ret < 0 ? ret : -EIO;
 	}
 
 	wac_i2c->query_status = true;
@@ -1183,94 +1173,33 @@ int wacom_i2c_coord(struct wacom_i2c *wac_i2c)
 
 int wacom_power(struct wacom_i2c *wac_i2c, bool on)
 {
-	struct wacom_g5_platform_data *pdata = wac_i2c->pdata;
-	struct i2c_client *client = wac_i2c->client;
-	static struct timespec64 off_time = { 0, 0 };
-	struct timespec64 cur_time;
-	int retval = 0;
-	static struct regulator *vddo;
+	struct device *dev = &wac_i2c->client->dev;
+	int ret;
 
-	input_info(true, &client->dev, "power %s\n",
-		   on ? "enabled" : "disabled");
-
-	if (!pdata) {
-		input_err(true, &client->dev, "%s, pdata is null\n", __func__);
-		return -EINVAL;
-	}
-
-	if (wac_i2c->power_enable == on) {
-		input_info(true, &client->dev, "pwr already %s\n",
-			   on ? "enabled" : "disabled");
+	if (wac_i2c->power_enable == on)
 		return 0;
-	}
 
 	if (on) {
-		long sec, usec;
+		s64 elapsed = ktime_us_delta(ktime_get_boottime(),
+					    wac_i2c->power_off_time);
 
-		ktime_get_real_ts64(&cur_time);
-		sec = cur_time.tv_sec - off_time.tv_sec;
-		usec = cur_time.tv_nsec / NSEC_PER_USEC -
-			off_time.tv_nsec / NSEC_PER_USEC;
-		if (!sec) {
-			usec = EPEN_OFF_TIME_LIMIT - usec;
-			if (usec > 500) {
-				usleep_range(usec, usec);
-				input_info(true, &client->dev,
-					   "%s, pwr on usleep %d\n", __func__,
-					   (int)usec);
-			}
+		if (elapsed < EPEN_OFF_TIME_LIMIT) {
+			unsigned int delay = EPEN_OFF_TIME_LIMIT - elapsed;
+
+			usleep_range(delay, delay + 500);
 		}
-	}
-
-	if (!vddo) {
-		vddo = devm_regulator_get(&client->dev, "vddo");
-
-		if (IS_ERR(vddo)) {
-			input_err(true, &client->dev,
-				  "%s: could not get vddo, rc = %ld\n",
-				  __func__, PTR_ERR(vddo));
-			vddo = NULL;
-			return -ENODEV;
-		}
-		retval = regulator_set_voltage(vddo, 3300000, 3300000);
-		if (retval)
-			input_err(true, &client->dev,
-				  "%s: unable to set vddo voltage to 3.3V\n",
-				  __func__);
-		input_err(true, &client->dev, "%s: 3.3V is enabled %s\n",
-			  __func__,
-			  regulator_is_enabled(vddo) ? "TRUE" : "FALSE");
-
-	}
-
-	if (on) {
-		retval = regulator_enable(vddo);
-		if (retval) {
-			input_err(true, &client->dev,
-				  "%s: Fail to enable regulator vddo[%d]\n",
-				  __func__, retval);
-		}
-		input_err(true, &client->dev, "%s: vddo is enabled[OK]\n",
-			  __func__);
+		ret = regulator_enable(wac_i2c->vddo);
 	} else {
-		if (regulator_is_enabled(vddo)) {
-			retval = regulator_disable(vddo);
-			if (retval) {
-				input_err(true, &client->dev,
-					  "%s: Fail to disable regulator vddo[%d]\n",
-					  __func__, retval);
-
-			}
-			input_err(true, &client->dev,
-				  "%s: vddo is disabled[OK]\n", __func__);
-		} else {
-			input_err(true, &client->dev,
-				  "%s: vddo is already disabled\n", __func__);
-		}
+		ret = regulator_disable(wac_i2c->vddo);
+	}
+	if (ret) {
+		dev_err(dev, "failed to %s vddo: %d\n", on ? "enable" : "disable", ret);
+		return ret;
 	}
 
+	if (!on)
+		wac_i2c->power_off_time = ktime_get_boottime();
 	wac_i2c->power_enable = on;
-
 	return 0;
 }
 
@@ -1310,17 +1239,15 @@ int wacom_get_irq_state(struct wacom_i2c *wac_i2c)
 
 void wacom_enable_irq(struct wacom_i2c *wac_i2c, bool enable)
 {
-	static int depth;
-
 	mutex_lock(&wac_i2c->irq_lock);
 	if (enable) {
-		if (depth) {
-			--depth;
+		if (wac_i2c->irq_disabled && !READ_ONCE(wac_i2c->stopping)) {
+			wac_i2c->irq_disabled = false;
 			enable_irq(wac_i2c->irq);
 		}
 	} else {
-		if (!depth) {
-			++depth;
+		if (!wac_i2c->irq_disabled) {
+			wac_i2c->irq_disabled = true;
 			disable_irq(wac_i2c->irq);
 		}
 	}
@@ -1328,23 +1255,21 @@ void wacom_enable_irq(struct wacom_i2c *wac_i2c, bool enable)
 
 #ifdef WACOM_IRQ_DEBUG
 	input_info(true, &wac_i2c->client->dev,
-		   "%s: Enable %d, depth %d\n", __func__, (int)enable, depth);
+		   "%s: Enable %d, depth %d\n", __func__, (int)enable, wac_i2c->irq_disabled);
 #endif
 }
 
 void wacom_enable_pdct_irq(struct wacom_i2c *wac_i2c, bool enable)
 {
-	static int depth;
-
 	mutex_lock(&wac_i2c->irq_lock);
 	if (enable) {
-		if (depth) {
-			--depth;
+		if (wac_i2c->pdct_irq_disabled && !READ_ONCE(wac_i2c->stopping)) {
+			wac_i2c->pdct_irq_disabled = false;
 			enable_irq(wac_i2c->irq_pdct);
 		}
 	} else {
-		if (!depth) {
-			++depth;
+		if (!wac_i2c->pdct_irq_disabled) {
+			wac_i2c->pdct_irq_disabled = true;
 			disable_irq(wac_i2c->irq_pdct);
 		}
 	}
@@ -1352,26 +1277,24 @@ void wacom_enable_pdct_irq(struct wacom_i2c *wac_i2c, bool enable)
 
 #ifdef WACOM_IRQ_DEBUG
 	input_info(true, &wac_i2c->client->dev,
-		   "%s: Enable %d, depth %d\n", __func__, (int)enable, depth);
+		   "%s: Enable %d, depth %d\n", __func__, (int)enable, wac_i2c->pdct_irq_disabled);
 #endif
 }
 
 static void wacom_enable_irq_wake(struct wacom_i2c *wac_i2c, bool enable)
 {
-	static int depth;
-
 	if (enable) {
-		if (depth++ == 0) {
+		if (wac_i2c->irq_wake_depth++ == 0) {
 			enable_irq_wake(wac_i2c->irq);
 
 			if (wac_i2c->pdata->use_garage)
 				enable_irq_wake(wac_i2c->irq_pdct);
 		}
 	} else {
-		if (depth == 0) {
+		if (wac_i2c->irq_wake_depth == 0) {
 			input_info(true, &wac_i2c->client->dev,
 				   "Unbalanced IRQ wake disable\n");
-		} else if (--depth == 0) {
+		} else if (--wac_i2c->irq_wake_depth == 0) {
 			disable_irq_wake(wac_i2c->irq);
 
 			if (wac_i2c->pdata->use_garage)
@@ -1385,6 +1308,9 @@ void wacom_wakeup_sequence(struct wacom_i2c *wac_i2c)
 	struct i2c_client *client = wac_i2c->client;
 
 	mutex_lock(&wac_i2c->lock);
+	if (READ_ONCE(wac_i2c->stopping))
+		goto out_power_on;
+
 
 	input_info(true, &client->dev,
 		   "%s: start, garage %s, ps %s, pen %s, epen %s, cover %s, count(%u,%u)[0x%x]\n",
@@ -1434,6 +1360,9 @@ void wacom_sleep_sequence(struct wacom_i2c *wac_i2c)
 	int retry = 1;
 
 	mutex_lock(&wac_i2c->lock);
+	if (READ_ONCE(wac_i2c->stopping))
+		goto out_power_off;
+
 
 	input_info(true, &client->dev,
 		   "%s: start, garage %s, ps %s, pen %s, epen %s, cover %s, count(%u,%u), set(0x%x), ret(0x%x)[0x%x]\n",
@@ -1544,6 +1473,9 @@ static irqreturn_t wacom_interrupt(int irq, void *dev_id)
 	s8 tilt_y = 0;
 	int ret = 0;
 	char data[COM_COORD_NUM + 1] = { 0, };
+
+	if (READ_ONCE(wac_i2c->stopping))
+		return IRQ_HANDLED;
 
 	if (!wac_i2c->screen_on && wac_i2c->survey_mode) {
 		input_info(true, &wac_i2c->client->dev,
@@ -1720,7 +1652,7 @@ static irqreturn_t wacom_interrupt_pdct(int irq, void *dev_id)
 	struct i2c_client *client = wac_i2c->client;
 	int ret;
 
-	if (wac_i2c->query_status == false)
+	if (READ_ONCE(wac_i2c->stopping) || !wac_i2c->query_status)
 		return IRQ_HANDLED;
 
 	wac_i2c->pen_pdct = gpio_get_value(wac_i2c->pdata->pdct_gpio);
@@ -2043,254 +1975,113 @@ static void wacom_i2c_block_softkey_work(struct work_struct *work)
 }
 #endif
 
-int load_fw_built_in(struct wacom_i2c *wac_i2c, int fw_index)
+static void wacom_i2c_unload_fw(struct wacom_i2c *wac_i2c)
 {
-	int retry = 3;
-	int ret;
-	const char *fw_load_path = NULL;
-
-	input_info(true, &wac_i2c->client->dev, "load_fw_built_in (%d)\n",fw_index);
-
-#ifdef CONFIG_SEC_FACTORY
-	if (fw_index == FW_FACTORY_PROC)
-		fw_load_path = wac_i2c->pdata->fw_fac_path;
-	else
-#endif
-		fw_load_path = wac_i2c->pdata->fw_path;
-
-	if (fw_load_path == NULL) {
-		input_err(true, wac_i2c->dev,
-			  "Unable to open firmware. fw_path is NULL\n");
-		return -EINVAL;
-	}
-
-	while (retry--) {
-		ret =
-		    request_firmware(&wac_i2c->firm_data,
-				     fw_load_path,
-				     &wac_i2c->client->dev);
-		if (ret < 0) {
-			input_err(true, &wac_i2c->client->dev,
-				  "Unable to open firmware. ret %d retry %d\n",
-				  ret, retry);
-			continue;
-		}
-		break;
-	}
-
-	if (ret < 0)
-		return ret;
-
-	wac_i2c->fw_img = (struct fw_image *)wac_i2c->firm_data->data;
-
-	return ret;
-}
-
-int wacom_i2c_load_fw(struct wacom_i2c *wac_i2c, u8 fw_path)
-{
-	int ret = 0;
-	struct fw_image *fw_img;
-	struct i2c_client *client = wac_i2c->client;
-
-	switch (fw_path) {
-	case FW_BUILT_IN:
-		ret = load_fw_built_in(wac_i2c,FW_BUILT_IN);
-		break;
-#ifdef CONFIG_SEC_FACTORY
-	case FW_FACTORY_PROC:
-		ret = load_fw_built_in(wac_i2c,FW_FACTORY_PROC);
-		break;
-#endif
-	default:
-		input_info(true, &client->dev, "unknown path(%d)\n", fw_path);
-		goto err_load_fw;
-	}
-
-	if (ret < 0)
-		goto err_load_fw;
-
-	fw_img = wac_i2c->fw_img;
-
-	/* header check */
-	if (fw_img->hdr_ver == 1 && fw_img->hdr_len == sizeof(struct fw_image)) {
-		wac_i2c->fw_data = (u8 *) fw_img->data;
-#if !defined(CONFIG_SEC_FACTORY)
-		if (fw_path == FW_BUILT_IN) {
-#else
-		if ((fw_path == FW_BUILT_IN) || (fw_path == FW_FACTORY_PROC)) {
-#endif
-			wac_i2c->fw_ver_file = fw_img->fw_ver1;
-			memcpy(wac_i2c->fw_chksum, fw_img->checksum, 5);
-		}
-	} else {
-		input_err(true, &client->dev, "no hdr\n");
-		wac_i2c->fw_data = (u8 *) fw_img;
-	}
-
-	return ret;
-
-err_load_fw:
-	wac_i2c->fw_data = NULL;
-	return ret;
-}
-
-void wacom_i2c_unload_fw(struct wacom_i2c *wac_i2c)
-{
-	switch (wac_i2c->fw_update_way) {
-	case FW_BUILT_IN:
-#ifdef CONFIG_SEC_FACTORY
-	case FW_FACTORY_PROC:
-#endif
-		release_firmware(wac_i2c->firm_data);
-		break;
-	default:
-		break;
-	}
-
-	wac_i2c->fw_img = NULL;
-	wac_i2c->fw_update_way = FW_NONE;
+	release_firmware(wac_i2c->firm_data);
 	wac_i2c->firm_data = NULL;
 	wac_i2c->fw_data = NULL;
 }
 
-int wacom_fw_update(struct wacom_i2c *wac_i2c, u8 fw_update_way, bool bforced)
+static int wacom_i2c_load_fw(struct wacom_i2c *wac_i2c, u8 source)
 {
-	struct i2c_client *client = wac_i2c->client;
-	u32 fw_ver_ic = wac_i2c->wac_feature->fw_version;
+	struct device *dev = &wac_i2c->client->dev;
+	const struct fw_image *image;
+	const char *path;
 	int ret;
 
-	input_info(true, &client->dev, "%s\n", __func__);
+	switch (source) {
+	case FW_BUILT_IN:
+		path = wac_i2c->pdata->fw_path;
+		break;
+#ifdef CONFIG_SEC_FACTORY
+	case FW_FACTORY_PROC:
+		path = wac_i2c->pdata->fw_fac_path;
+		break;
+#endif
+	default:
+		return -EINVAL;
+	}
+	if (!path)
+		return -EINVAL;
 
-	if (wake_lock_active(&wac_i2c->fw_wakelock)) {
-		input_info(true, &client->dev,
-			   "update is already running. pass\n");
-		return 0;
+	ret = request_firmware_direct(&wac_i2c->firm_data, path, dev);
+	if (ret)
+		return ret;
+
+	image = (const struct fw_image *)wac_i2c->firm_data->data;
+	if (wac_i2c->firm_data->size != sizeof(*image) + W9019_FW_SIZE ||
+	    image->hdr_ver != 1 || image->hdr_len != sizeof(*image) ||
+	    le32_to_cpu(image->fw_len) != W9019_FW_SIZE) {
+		dev_err(dev, "invalid W9019 firmware image %s\n", path);
+		wacom_i2c_unload_fw(wac_i2c);
+		return -EINVAL;
 	}
 
-	mutex_lock(&wac_i2c->update_lock);
-	wacom_enable_irq(wac_i2c, false);
-	wacom_enable_pdct_irq(wac_i2c, false);
-
-	/* release pen, if it is pressed */
-	if (wac_i2c->pen_pressed || wac_i2c->side_pressed || wac_i2c->pen_prox)
-		forced_release(wac_i2c);
-
-	ret = wacom_i2c_load_fw(wac_i2c, fw_update_way);
-	if (ret < 0) {
-		input_info(true, &client->dev, "failed to load fw data\n");
-		wac_i2c->wac_feature->update_status = FW_UPDATE_FAIL;
-		goto err_update_load_fw;
-	}
-	wac_i2c->fw_update_way = fw_update_way;
-
-	/* firmware info */
-	input_info(true, &client->dev,
-		   "wacom fw ver : 0x%x, new fw ver : 0x%x\n",
-		   wac_i2c->wac_feature->fw_version, wac_i2c->fw_ver_file);
-
-	if (!bforced) {
-		if (fw_ver_ic == wac_i2c->fw_ver_file) {
-			input_info(true, &client->dev, "pass fw update\n");
-			wac_i2c->do_crc_check = true;
-			/* need to check crc */
-		} else if (fw_ver_ic > wac_i2c->fw_ver_file) {
-			input_info(true, &client->dev,
-				   "dont need to update fw\n");
-			goto out_update_fw;
-		}
-
-		/* ic < file then update */
-	}
-
-	cancel_work_sync(&wac_i2c->update_work);
-	schedule_work(&wac_i2c->update_work);
-	mutex_unlock(&wac_i2c->update_lock);
-
-	return 0;
-
-out_update_fw:
-	wacom_i2c_unload_fw(wac_i2c);
-err_update_load_fw:
-	wacom_enable_irq(wac_i2c, true);
-	wacom_enable_pdct_irq(wac_i2c, true);
-	mutex_unlock(&wac_i2c->update_lock);
-
+	wac_i2c->fw_data = (u8 *)image->data;
+	wac_i2c->fw_ver_file = le16_to_cpu(image->fw_ver1);
+	memcpy(wac_i2c->fw_chksum, image->checksum, sizeof(image->checksum));
 	return 0;
 }
 
-static int wacom_i2c_remove(struct i2c_client *client);
+int wacom_fw_update(struct wacom_i2c *wac_i2c, u8 source)
+{
+	int ret;
+
+	mutex_lock(&wac_i2c->update_lock);
+	if (READ_ONCE(wac_i2c->stopping)) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (wac_i2c->firm_data) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	ret = wacom_i2c_load_fw(wac_i2c, source);
+	if (ret) {
+		wac_i2c->wac_feature->update_status = FW_UPDATE_FAIL;
+		goto out;
+	}
+
+	wake_lock(&wac_i2c->fw_wakelock);
+	wacom_enable_irq(wac_i2c, false);
+	wacom_enable_pdct_irq(wac_i2c, false);
+	if (wac_i2c->pen_pressed || wac_i2c->side_pressed || wac_i2c->pen_prox)
+		forced_release(wac_i2c);
+
+	wac_i2c->wac_feature->update_status = FW_UPDATE_RUNNING;
+	schedule_work(&wac_i2c->update_work);
+out:
+	mutex_unlock(&wac_i2c->update_lock);
+	return ret;
+}
 
 static void wacom_i2c_update_work(struct work_struct *work)
 {
 	struct wacom_i2c *wac_i2c =
 	    container_of(work, struct wacom_i2c, update_work);
-	struct i2c_client *client = wac_i2c->client;
-	struct wacom_features *feature = wac_i2c->wac_feature;
-	int ret = 0;
-	int retry = 3;
+	struct device *dev = &wac_i2c->client->dev;
+	int ret;
 
-	if (wac_i2c->fw_update_way == FW_NONE)
-		goto end_fw_update;
-
-	wake_lock(&wac_i2c->fw_wakelock);
-
-	/* CRC Check */
-	if (wac_i2c->do_crc_check) {
-		wac_i2c->do_crc_check = false;
-
-		ret = wacom_checksum(wac_i2c);
-		if (ret) {
-			input_info(true, &client->dev, "crc ok, do not update\n");
-			goto err_update_fw;
-		}
-
-		input_info(true, &client->dev, "crc err, do update\n");
-	}
-
-	feature->update_status = FW_UPDATE_RUNNING;
-
-	while (retry--) {
-		ret = wacom_i2c_flash(wac_i2c);
-		if (ret) {
-			input_info(true, &client->dev,
-				   "failed to flash fw(%d)\n", ret);
-			continue;
-		}
-		break;
-	}
-	if (ret) {
-		feature->update_status = FW_UPDATE_FAIL;
-		feature->fw_version = 0;
-		goto err_update_fw;
-	}
-
-	ret = wacom_i2c_query(wac_i2c);
-	if (ret < 0) {
-		input_info(true, &client->dev, "failed to query to IC(%d)\n",
-			   ret);
-		feature->update_status = FW_UPDATE_FAIL;
-		goto err_update_fw;
-	}
-
-	feature->update_status = FW_UPDATE_PASS;
-
-err_update_fw:
-	wake_unlock(&wac_i2c->fw_wakelock);
-end_fw_update:
-	wacom_i2c_unload_fw(wac_i2c);
-
-	ret = wacom_open_test(wac_i2c);
+	ret = wacom_i2c_flash(wac_i2c);
 	if (ret)
-		input_err(true, &client->dev, "open test check failed\n");
-
-	wacom_enable_irq(wac_i2c, true);
-	wacom_enable_pdct_irq(wac_i2c, true);
-
-	if (feature->update_status == FW_UPDATE_FAIL) {
-		input_err(true, &client->dev,
-				"%s : failed to download FW & unload wacom driver\n", __func__);
-		wacom_i2c_remove(wac_i2c->client);
+		dev_err(dev, "failed to flash firmware: %d\n", ret);
+	if (!ret)
+		ret = wacom_i2c_query(wac_i2c);
+	if (!ret && wac_i2c->wac_feature->fw_version != wac_i2c->fw_ver_file) {
+		dev_err(dev, "controller reports an unexpected firmware version\n");
+		ret = -EIO;
 	}
+
+	mutex_lock(&wac_i2c->update_lock);
+	wac_i2c->wac_feature->update_status = ret ? FW_UPDATE_FAIL : FW_UPDATE_PASS;
+	wacom_i2c_unload_fw(wac_i2c);
+	if (!READ_ONCE(wac_i2c->stopping)) {
+		wacom_enable_irq(wac_i2c, true);
+		wacom_enable_pdct_irq(wac_i2c, true);
+	}
+	wake_unlock(&wac_i2c->fw_wakelock);
+	mutex_unlock(&wac_i2c->update_lock);
 }
 
 static void wacom_usb_typec_work(struct work_struct *work)
@@ -2404,19 +2195,18 @@ static void wacom_usb_typec_nb_register_work(struct work_struct *work)
 	struct wacom_i2c *wac_i2c = container_of(work, struct wacom_i2c,
 							typec_nb_reg_work.work);
 	int ret;
-	static int count;
 
-	if (!wac_i2c || count > 100)
+	if (READ_ONCE(wac_i2c->stopping) || wac_i2c->typec_register_attempts >= 100)
 		return;
 
 	ret = manager_notifier_register(&wac_i2c->typec_nb,
 					wacom_usb_typec_notification_cb,
 					MANAGER_NOTIFY_CCIC_DP);
 	if (ret) {
-		count++;
+		wac_i2c->typec_register_attempts++;
 		schedule_delayed_work(&wac_i2c->typec_nb_reg_work, msecs_to_jiffies(10));
 	} else {
-		input_err(true, &wac_i2c->client->dev, "%s: success\n", __func__);
+		wac_i2c->typec_registered = true;
 	}
 }
 
@@ -2683,6 +2473,15 @@ static int wacom_i2c_probe(struct i2c_client *client,
 		return ret;
 	}
 
+	wac_i2c->vddo = devm_regulator_get(&client->dev, "vddo");
+	if (IS_ERR(wac_i2c->vddo))
+		return dev_err_probe(&client->dev, PTR_ERR(wac_i2c->vddo),
+				     "failed to get vddo\n");
+
+	ret = regulator_set_voltage(wac_i2c->vddo, 3300000, 3300000);
+	if (ret)
+		return dev_err_probe(&client->dev, ret, "failed to set vddo voltage\n");
+
 	/* using managed input device */
 	input = devm_input_allocate_device(&client->dev);
 	if (!input) {
@@ -2728,12 +2527,12 @@ static int wacom_i2c_probe(struct i2c_client *client,
 	wac_i2c->irq = gpio_to_irq(pdata->irq_gpio);
 	wac_i2c->irq_pdct = gpio_to_irq(pdata->pdct_gpio);
 	wac_i2c->pen_pdct = PDCT_NOSIGNAL;
-	wac_i2c->fw_img = NULL;
-	wac_i2c->fw_update_way = FW_NONE;
 	wac_i2c->fullscan_mode = false;
 	wac_i2c->wacom_noise_state = WACOM_NOISE_LOW;
 	wac_i2c->tsp_noise_mode = EPEN_GLOBAL_SCAN_MODE;
-	wac_i2c->wac_feature = &wacom_feature_EMR;
+	wac_i2c->features = wacom_feature_EMR;
+	wac_i2c->wac_feature = &wac_i2c->features;
+	wac_i2c->stopping = true;
 	wac_i2c->survey_mode = EPEN_SURVEY_MODE_NONE;
 	wac_i2c->function_result = EPEN_EVENT_PEN_OUT;
 	wac_i2c->battery_saving_mode = 0;	/* it needs */
@@ -2741,23 +2540,30 @@ static int wacom_i2c_probe(struct i2c_client *client,
 	wac_i2c->reset_flag = false;
 	wac_i2c->pm_suspend = false;
 
-	wacom_get_drv_data(wac_i2c);
-
 	/*Set client data */
 	i2c_set_clientdata(client, wac_i2c);
 	i2c_set_clientdata(wac_i2c->client_boot, wac_i2c);
 
-	/* compensation to protect from flash mode */
-	wacom_compulsory_flash_mode(wac_i2c, true);
-	wacom_compulsory_flash_mode(wac_i2c, false);
+	/* Keep the controller in normal mode throughout probe. */
+	ret = gpio_direction_output(pdata->fwe_gpio, 0);
+	if (ret)
+		goto err_client_boot;
 
-	/* Power on */
-	wacom_power(wac_i2c, true);
+	ret = wacom_power(wac_i2c, true);
+	if (ret)
+		goto err_client_boot;
 	wac_i2c->screen_on = true;
-	/* need to delay for query */
 	msleep(100);
 
-	wacom_i2c_query(wac_i2c);
+	ret = wacom_i2c_query(wac_i2c);
+	if (ret)
+		goto err_power;
+
+	/* Expose the packaged version without writing firmware to the pen. */
+	ret = wacom_i2c_load_fw(wac_i2c, FW_BUILT_IN);
+	if (ret)
+		goto err_power;
+	wacom_i2c_unload_fw(wac_i2c);
 
 	input->name = "sec_e-pen";
 	wacom_i2c_set_input_values(wac_i2c, input, DEX_MODE_STYLUS);
@@ -2844,13 +2650,12 @@ static int wacom_i2c_probe(struct i2c_client *client,
 	}
 	input_info(true, &client->dev, "init pdct %d\n", wac_i2c->irq_pdct);
 
-	init_pen_insert(wac_i2c);
-
 	ret = wacom_sec_init(wac_i2c);
 	if (ret)
 		goto err_sec_init;
 
-	wacom_fw_update(wac_i2c, FW_BUILT_IN, false);
+	WRITE_ONCE(wac_i2c->stopping, false);
+	init_pen_insert(wac_i2c);
 
 	device_init_wakeup(&client->dev, true);
 
@@ -2877,20 +2682,18 @@ static int wacom_i2c_probe(struct i2c_client *client,
 	return 0;
 
 err_sec_init:
+	devm_free_irq(&client->dev, wac_i2c->irq_pdct, wac_i2c);
 err_request_pdct_irq:
+	devm_free_irq(&client->dev, wac_i2c->irq, wac_i2c);
 err_request_irq:
 err_register_input_dev:
 	wake_lock_destroy(&wac_i2c->fw_wakelock);
 	wake_lock_destroy(&wac_i2c->wakelock);
-	mutex_destroy(&wac_i2c->irq_lock);
-	mutex_destroy(&wac_i2c->update_lock);
-	mutex_destroy(&wac_i2c->lock);
-
+err_power:
+	wacom_power(wac_i2c, false);
+err_client_boot:
 	i2c_unregister_device(wac_i2c->client_boot);
-
-	input_err(true, &client->dev, "failed to probe\n");
-
-	return ret;
+	return dev_err_probe(&client->dev, ret, "failed to initialize digitizer\n");
 }
 
 #ifdef CONFIG_PM
@@ -2925,57 +2728,76 @@ static int wacom_i2c_resume(struct device *dev)
 static SIMPLE_DEV_PM_OPS(wacom_pm_ops, wacom_i2c_suspend, wacom_i2c_resume);
 #endif
 
-static void wacom_i2c_shutdown(struct i2c_client *client)
+static void wacom_i2c_stop(struct wacom_i2c *wac_i2c)
 {
-	struct wacom_i2c *wac_i2c = i2c_get_clientdata(client);
+	mutex_lock(&wac_i2c->update_lock);
+	WRITE_ONCE(wac_i2c->stopping, true);
+	mutex_unlock(&wac_i2c->update_lock);
 
-	if (!wac_i2c)
-		return;
+	/* Drain any input or display power transition already in progress. */
+	mutex_lock(&wac_i2c->lock);
+	mutex_unlock(&wac_i2c->lock);
 
 	wacom_enable_irq(wac_i2c, false);
 	wacom_enable_pdct_irq(wac_i2c, false);
+	if (wac_i2c->irq_wake_depth) {
+		wac_i2c->irq_wake_depth = 1;
+		wacom_enable_irq_wake(wac_i2c, false);
+	}
+
+	if (wac_i2c->pdata->table_swap) {
+		cancel_delayed_work_sync(&wac_i2c->typec_nb_reg_work);
+		if (wac_i2c->typec_registered) {
+			manager_notifier_unregister(&wac_i2c->typec_nb);
+			wac_i2c->typec_registered = false;
+		}
+		cancel_delayed_work_sync(&wac_i2c->usb_typec_work);
+	}
+	cancel_delayed_work_sync(&wac_i2c->pen_insert_dwork);
+	cancel_delayed_work_sync(&wac_i2c->resume_work);
+	cancel_delayed_work_sync(&wac_i2c->fullscan_check_work);
+#ifdef WACOM_USE_SOFTKEY_BLOCK
+	cancel_delayed_work_sync(&wac_i2c->softkey_block_work);
+#endif
+	if (cancel_work_sync(&wac_i2c->update_work)) {
+		wacom_i2c_unload_fw(wac_i2c);
+		wake_unlock(&wac_i2c->fw_wakelock);
+	}
 
 	wacom_power(wac_i2c, false);
+}
 
-	input_info(true, &wac_i2c->client->dev, "%s\n", __func__);
+static void wacom_i2c_shutdown(struct i2c_client *client)
+{
+	wacom_i2c_stop(i2c_get_clientdata(client));
 }
 
 static int wacom_i2c_remove(struct i2c_client *client)
 {
 	struct wacom_i2c *wac_i2c = i2c_get_clientdata(client);
 
-	input_info(true, &wac_i2c->client->dev, "%s called!\n", __func__);
-
-	device_init_wakeup(&client->dev, false);
-
+	wacom_sec_remove(wac_i2c);
 #ifdef CONFIG_FB
 	if (wac_i2c->fb_notifier_registered)
 		fb_unregister_client(&wac_i2c->fb_notifier);
 #endif
+	wacom_i2c_stop(wac_i2c);
+	device_init_wakeup(&client->dev, false);
 
-	wacom_enable_irq(wac_i2c, false);
-	wacom_enable_pdct_irq(wac_i2c, false);
-
-	wacom_power(wac_i2c, false);
+	devm_free_irq(&client->dev, wac_i2c->irq_pdct, wac_i2c);
+	devm_free_irq(&client->dev, wac_i2c->irq, wac_i2c);
+	if (wac_i2c->pdata->support_dex) {
+		input_unregister_device(wac_i2c->input_dev_pad);
+		input_unregister_device(wac_i2c->input_dev_virtual);
+	}
+	input_unregister_device(wac_i2c->input_dev_pen);
 
 	wake_lock_destroy(&wac_i2c->fw_wakelock);
 	wake_lock_destroy(&wac_i2c->wakelock);
 	mutex_destroy(&wac_i2c->irq_lock);
 	mutex_destroy(&wac_i2c->update_lock);
 	mutex_destroy(&wac_i2c->lock);
-
-	wacom_sec_remove(wac_i2c);
-
 	i2c_unregister_device(wac_i2c->client_boot);
-
-	if (wac_i2c->pdata->support_dex) {
-		input_unregister_device(wac_i2c->input_dev_pad);
-		input_unregister_device(wac_i2c->input_dev_virtual);
-		wac_i2c->input_dev = wac_i2c->input_dev_pen;
-	}
-
-	input_unregister_device(wac_i2c->input_dev);
-
 	return 0;
 }
 

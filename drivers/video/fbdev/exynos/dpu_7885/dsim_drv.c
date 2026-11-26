@@ -1209,54 +1209,69 @@ int dsim_create_cmd_rw_sysfs(struct dsim_device *dsim)
 	return ret;
 }
 
-static void dsim_parse_lcd_info(struct dsim_device *dsim)
+static int dsim_parse_lcd_info(struct dsim_device *dsim)
 {
 	u32 res[3];
 	struct device_node *node;
 
 	node = of_parse_phandle(dsim->dev->of_node, "lcd_info", 0);
+	if (!node) {
+		dev_err(dsim->dev, "missing lcd_info panel phandle\n");
+		return -EINVAL;
+	}
 
-	of_property_read_u32(node, "mode", &dsim->lcd_info.mode);
+	if (of_property_read_u32(node, "mode", &dsim->lcd_info.mode))
+		goto invalid;
 	dsim_dbg("%s mode\n", dsim->lcd_info.mode ? "command" : "video");
 
-	of_property_read_u32_array(node, "resolution", res, 2);
+	if (of_property_read_u32_array(node, "resolution", res, 2) ||
+	    !res[0] || !res[1])
+		goto invalid;
 	dsim->lcd_info.xres = res[0];
 	dsim->lcd_info.yres = res[1];
 	dsim_info("LCD(%s) resolution: xres(%d), yres(%d)\n",
 			of_node_full_name(node), res[0], res[1]);
 
-	of_property_read_u32_array(node, "size", res, 2);
-	dsim->lcd_info.width = res[0];
-	dsim->lcd_info.height = res[1];
-	dsim_dbg("LCD size: width(%d), height(%d)\n", res[0], res[1]);
+	if (!of_property_read_u32_array(node, "size", res, 2)) {
+		dsim->lcd_info.width = res[0];
+		dsim->lcd_info.height = res[1];
+		dsim_dbg("LCD size: width(%d), height(%d)\n", res[0], res[1]);
+	}
 
 	of_property_read_u32(node, "timing,refresh", &dsim->lcd_info.fps);
 	dsim_dbg("LCD refresh rate(%d)\n", dsim->lcd_info.fps);
 
-	of_property_read_u32_array(node, "timing,h-porch", res, 3);
+	if (of_property_read_u32_array(node, "timing,h-porch", res, 3))
+		goto invalid;
 	dsim->lcd_info.hbp = res[0];
 	dsim->lcd_info.hfp = res[1];
 	dsim->lcd_info.hsa = res[2];
 	dsim_dbg("hbp(%d), hfp(%d), hsa(%d)\n", res[0], res[1], res[2]);
 
-	of_property_read_u32_array(node, "timing,v-porch", res, 3);
+	if (of_property_read_u32_array(node, "timing,v-porch", res, 3))
+		goto invalid;
 	dsim->lcd_info.vbp = res[0];
 	dsim->lcd_info.vfp = res[1];
 	dsim->lcd_info.vsa = res[2];
 	dsim_dbg("vbp(%d), vfp(%d), vsa(%d)\n", res[0], res[1], res[2]);
 
-	of_property_read_u32(node, "timing,dsi-hs-clk", &dsim->lcd_info.hs_clk);
+	if (of_property_read_u32(node, "timing,dsi-hs-clk", &dsim->lcd_info.hs_clk) ||
+	    !dsim->lcd_info.hs_clk)
+		goto invalid;
 	dsim->clks.hs_clk = dsim->lcd_info.hs_clk;
 	dsim_dbg("requested hs clock(%d)\n", dsim->lcd_info.hs_clk);
 
-	of_property_read_u32_array(node, "timing,pms", res, 3);
+	if (of_property_read_u32_array(node, "timing,pms", res, 3) ||
+	    !res[0] || !res[1])
+		goto invalid;
 	dsim->lcd_info.dphy_pms.p = res[0];
 	dsim->lcd_info.dphy_pms.m = res[1];
 	dsim->lcd_info.dphy_pms.s = res[2];
 	dsim_dbg("p(%d), m(%d), s(%d)\n", res[0], res[1], res[2]);
 
-	of_property_read_u32(node, "timing,dsi-escape-clk",
-			&dsim->lcd_info.esc_clk);
+	if (of_property_read_u32(node, "timing,dsi-escape-clk",
+				 &dsim->lcd_info.esc_clk) || !dsim->lcd_info.esc_clk)
+		goto invalid;
 	dsim->clks.esc_clk = dsim->lcd_info.esc_clk;
 	dsim_dbg("requested escape clock(%d)\n", dsim->lcd_info.esc_clk);
 
@@ -1283,7 +1298,9 @@ static void dsim_parse_lcd_info(struct dsim_device *dsim)
 		dsim_info("dsc slice height(%d)\n", dsim->lcd_info.dsc_slice_h);
 	}
 
-	of_property_read_u32(node, "data_lane", &dsim->data_lane_cnt);
+	if (of_property_read_u32(node, "data_lane", &dsim->data_lane_cnt) ||
+	    !dsim->data_lane_cnt || dsim->data_lane_cnt > MAX_DSIM_DATALANE_CNT)
+		goto invalid;
 	dsim_info("using data lane count(%d)\n", dsim->data_lane_cnt);
 
 	dsim->lcd_info.data_lane = dsim->data_lane_cnt;
@@ -1314,6 +1331,14 @@ static void dsim_parse_lcd_info(struct dsim_device *dsim)
 			dsim->lcd_info.update_min_w, dsim->lcd_info.update_min_h);
 		}
 	}
+
+	of_node_put(node);
+	return 0;
+
+invalid:
+	dev_err(dsim->dev, "invalid panel timings or configuration in %pOF\n", node);
+	of_node_put(node);
+	return -EINVAL;
 }
 
 static int dsim_parse_dt(struct dsim_device *dsim, struct device *dev)
@@ -1324,6 +1349,10 @@ static int dsim_parse_dt(struct dsim_device *dsim, struct device *dev)
 	}
 
 	dsim->id = of_alias_get_id(dev->of_node, "dsim");
+	if (dsim->id < 0 || dsim->id >= MAX_DSIM_CNT) {
+		dev_err(dev, "invalid DSIM alias: %d\n", dsim->id);
+		return -EINVAL;
+	}
 	dsim_info("dsim(%d) probe start..\n", dsim->id);
 
 #if !defined(PHY_FRAMEWORK_DIS)
@@ -1336,9 +1365,7 @@ static int dsim_parse_dt(struct dsim_device *dsim, struct device *dev)
 
 	dsim->dev = dev;
 
-	dsim_parse_lcd_info(dsim);
-
-	return 0;
+	return dsim_parse_lcd_info(dsim);
 }
 
 static void dsim_register_panel(struct dsim_device *dsim)
@@ -1392,9 +1419,9 @@ static int dsim_init_resources(struct dsim_device *dsim, struct platform_device 
 	dsim_info("res: start(0x%x), end(0x%x)\n", (u32)res->start, (u32)res->end);
 
 	dsim->res.regs = devm_ioremap_resource(dsim->dev, res);
-	if (!dsim->res.regs) {
+	if (IS_ERR(dsim->res.regs)) {
 		dsim_err("failed to remap DSIM SFR region\n");
-		return -EINVAL;
+		return PTR_ERR(dsim->res.regs);
 	}
 
 	res = platform_get_resource(pdev, IORESOURCE_IRQ, 0);
@@ -1431,20 +1458,23 @@ static int dsim_probe(struct platform_device *pdev)
 	dsim = devm_kzalloc(dev, sizeof(struct dsim_device), GFP_KERNEL);
 	if (!dsim) {
 		dsim_err("failed to allocate dsim device.\n");
-		ret = -ENOMEM;
-		goto err;
+		return -ENOMEM;
 	}
 
 	M20_MARK();
 	ret = dsim_parse_dt(dsim, dev);
 	if (ret)
-		goto err_dt;
+		return ret;
 
-	dsim_drvdata[dsim->id] = dsim;
 	M20_MARK();
 	ret = dsim_get_clocks(dsim);
 	if (ret)
-		goto err_dt;
+		return ret;
+
+	M20_MARK();
+	ret = dsim_get_data_lanes(dsim);
+	if (ret)
+		return ret;
 
 	spin_lock_init(&dsim->slock);
 	mutex_init(&dsim->cmd_lock);
@@ -1454,8 +1484,9 @@ static int dsim_probe(struct platform_device *pdev)
 	M20_MARK();
 	ret = dsim_init_resources(dsim, pdev);
 	if (ret)
-		goto err_dt;
+		return ret;
 
+	dsim_drvdata[dsim->id] = dsim;
 	M20_MARK();
 	dsim_init_subdev(dsim);
 	platform_set_drvdata(pdev, dsim);
@@ -1466,11 +1497,6 @@ static int dsim_probe(struct platform_device *pdev)
 #if defined(CONFIG_PM)
 	pm_runtime_enable(dev);
 #endif
-
-	M20_MARK();
-	ret = dsim_get_data_lanes(dsim);
-	if (ret)
-		goto err_dt;
 
 #if !defined(PHY_FRAMEWORK_DIS)
 	/* HACK */
@@ -1509,11 +1535,6 @@ static int dsim_probe(struct platform_device *pdev)
 #endif
 
 	return 0;
-
-err_dt:
-	kfree(dsim);
-err:
-	return ret;
 }
 
 static int dsim_remove(struct platform_device *pdev)

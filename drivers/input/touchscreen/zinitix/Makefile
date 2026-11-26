@@ -1,0 +1,1 @@
+obj-$(CONFIG_TOUCHSCREEN_ZINITIX_ZT75XX_WISDOM) += zinitix_zt75xx_ts.o

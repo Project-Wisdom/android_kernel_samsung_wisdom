@@ -1335,6 +1335,13 @@ config TOUCHSCREEN_ZINITIX
 	  To compile this driver as a module, choose M here: the
 	  module will be called zinitix.
 
+config TOUCHSCREEN_ZINITIX_ZT75XX_WISDOM
+	bool "Zinitix ZT7548 touchscreen for Wisdom"
+	depends on I2C=y
+	help
+	  Build the Samsung ZT7548 driver with the native board protocol,
+	  firmware, and multitouch and gesture reporting used on Wisdom.
+
 endif
 
 source "drivers/input/touchscreen/himax_83xxx/Kconfig"

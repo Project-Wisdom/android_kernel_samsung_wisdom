@@ -3,6 +3,7 @@
 #include <asm/uaccess.h>
 #include <linux/io.h>
 #include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
@@ -1996,7 +1997,9 @@ late_initcall_sync(ect_dump_init);
  */
 static int ect_map_from_dt(void)
 {
-	struct device_node *np;
+	struct device_node *np, *region;
+	struct reserved_mem *rmem;
+	char region_path[sizeof("/reserved-memory/ect@ffffffff")];
 	u32 pa, size;
 	void *va;
 
@@ -2006,11 +2009,29 @@ static int ect_map_from_dt(void)
 	if (!np)
 		return -ENODEV;
 	if (of_property_read_u32(np, "parameter_address", &pa) ||
-	    of_property_read_u32(np, "parameter_size", &size) || !size) {
+	    of_property_read_u32(np, "parameter_size", &size) ||
+	    size < sizeof(struct ect_header)) {
 		of_node_put(np);
 		return -EINVAL;
 	}
+	if (of_find_property(np, "memory-region", NULL)) {
+		region = of_parse_phandle(np, "memory-region", 0);
+	} else {
+		/* The original 5.10 reference uses the conventional node name. */
+		snprintf(region_path, sizeof(region_path), "/reserved-memory/ect@%x", pa);
+		region = of_find_node_by_path(region_path);
+	}
 	of_node_put(np);
+	if (!region)
+		return -ENODEV;
+
+	rmem = of_reserved_mem_lookup(region);
+	if (!of_property_read_bool(region, "no-map") || !rmem ||
+	    rmem->base != pa || rmem->size < size) {
+		of_node_put(region);
+		return -EINVAL;
+	}
+	of_node_put(region);
 	va = memremap(pa, size, MEMREMAP_WB);
 	if (!va)
 		return -ENOMEM;
@@ -2329,8 +2350,9 @@ int ect_parse_binary_header(void)
 	int ret = 0;
 	int i, j;
 	char *block_name;
-	void *address;
+	void *address, *end;
 	unsigned int length, offset;
+	size_t entry_size;
 	struct ect_header *ect_header;
 
 	ret = ect_map_from_dt();
@@ -2338,33 +2360,47 @@ int ect_parse_binary_header(void)
 		return ret;
 
 	address = (void *)ect_address;
-	if (address == NULL)
-		return -EINVAL;
-
-	ect_header = kzalloc(sizeof(struct ect_header), GFP_KERNEL);
+	end = address + ect_size;
+	ect_header = kzalloc(sizeof(*ect_header), GFP_KERNEL);
+	if (!ect_header)
+		return -ENOMEM;
 
 	ect_parse_integer(&address, ect_header->sign);
 	ect_parse_integer(&address, ect_header->version);
 	ect_parse_integer(&address, &ect_header->total_size);
 	ect_parse_integer(&address, &ect_header->num_of_header);
 
-	if (memcmp(ect_header->sign, ect_signature, sizeof(ect_signature) - 1)) {
+	if (memcmp(ect_header->sign, ect_signature, sizeof(ect_signature) - 1) ||
+	    ect_header->total_size > ect_size || ect_header->num_of_header < 0 ||
+	    ect_header->num_of_header > (end - address) / (3 * sizeof(u32))) {
 		ret = -EINVAL;
-		goto err_memcmp;
+		goto err_header;
 	}
 
 	ect_present_test_data(ect_header->version);
 
 	for (i = 0; i < ect_header->num_of_header; ++i) {
-		if (ect_parse_string(&address, &block_name, &length)) {
-			ret = -EINVAL;
-			goto err_parse_string;
-		}
+		if (end - address < 2 * sizeof(u32))
+			goto err_entry;
+		ect_parse_integer(&address, &length);
+		if (length >= end - address)
+			goto err_entry;
+		entry_size = ALIGN((size_t)length + 1, ALIGNMENT_SIZE);
+		if (entry_size > end - address - sizeof(u32))
+			goto err_entry;
 
+		block_name = address;
+		if (block_name[length] != '\0')
+			goto err_entry;
+		address += entry_size;
 		ect_parse_integer(&address, &offset);
+		if (offset % sizeof(u32) || offset > ect_size - 3 * sizeof(u32))
+			goto err_entry;
 
 		for (j = 0; j < ARRAY_SIZE(ect_list); ++j) {
-			if (strncmp(block_name, ect_list[j].block_name, ect_list[j].block_name_length) != 0)
+			if (length < ect_list[j].block_name_length ||
+			    strncmp(block_name, ect_list[j].block_name,
+				    ect_list[j].block_name_length))
 				continue;
 
 			if (ect_list[j].parser((void *)ect_address + offset, ect_list + j)) {
@@ -2381,9 +2417,10 @@ int ect_parse_binary_header(void)
 
 	return ret;
 
+err_entry:
+	ret = -EINVAL;
 err_parser:
-err_parse_string:
-err_memcmp:
+err_header:
 	kfree(ect_header);
 
 	return ret;

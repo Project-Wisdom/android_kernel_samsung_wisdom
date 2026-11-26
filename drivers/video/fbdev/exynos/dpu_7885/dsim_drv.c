@@ -739,13 +739,15 @@ int dsim_runtime_reset(struct dsim_device *dsim)
 }
 
 #if defined(PHY_FRAMEWORK_DIS)
-void dphy_power_on(struct dsim_device *dsim, int on)
+int dphy_power_on(struct dsim_device *dsim, int on)
 {
 	int val;
 
 	if (on) {
 		/* for DPHY isolation release */
 		dphy_isolation = ioremap(0x11c80678, 0x4);
+		if (!dphy_isolation)
+			return -ENOMEM;
 		val = (0x1<<0);
 		writel(val, dphy_isolation);
 	} else {
@@ -754,9 +756,10 @@ void dphy_power_on(struct dsim_device *dsim, int on)
 		writel(val, dphy_isolation);
 		iounmap(dphy_isolation);
 	}
+	return 0;
 }
 #else
-void dphy_power_on(struct dsim_device *dsim, int on)
+int dphy_power_on(struct dsim_device *dsim, int on)
 {
 	int ret = 0;
 
@@ -767,11 +770,13 @@ void dphy_power_on(struct dsim_device *dsim, int on)
 
 	if (ret < 0)
 		dsim_err("%s: err: %d\n", __func__, ret);
+
+	return ret;
 }
 #endif
 
-static void __iomem *dispaud;	/* 0x11C84020 */
-static void __iomem *dphydsi;	/* 0x11C80678 */
+static int dsim_disable(struct dsim_device *dsim);
+
 static int dsim_enable(struct dsim_device *dsim)
 {
 	int ret = 0;
@@ -790,16 +795,20 @@ static int dsim_enable(struct dsim_device *dsim)
 
 #if defined(CONFIG_PM)
 	M20_MARK();
-	pm_runtime_get_sync(dsim->dev);
+	ret = pm_runtime_resume_and_get(dsim->dev);
 #else
-	dsim_runtime_resume(dsim->dev);
+	ret = dsim_runtime_resume(dsim->dev);
 #endif
+	if (ret < 0)
+		return ret;
 
 	M20_MARK();
 	dpu_sysreg_set_lpmux(dsim->res.ss_regs);
 
 	M20_MARK();
-	dphy_power_on(dsim, 1);
+	ret = dphy_power_on(dsim, 1);
+	if (ret)
+		goto err_pm;
 
 	M20_MARK();
 	dsim_set_panel_power_early(dsim);
@@ -818,24 +827,12 @@ static int dsim_enable(struct dsim_device *dsim)
 	dsim_set_panel_power(dsim, 1);
 #endif
 
-	if (!dispaud) {
-		dispaud = ioremap(0x11C84020, SZ_4);
-		dphydsi = ioremap(0x11C80678, SZ_4);
-	}
-
-	M20_MARK();
-	mutex_lock(&dsim->phy->mutex);
-	dsim_info("%s: power_count: %d, disable_depth: %d, direct_complete: %d\n", __func__,
-		dsim->phy->power_count, dsim->phy->dev.power.disable_depth, dsim->phy->dev.power.direct_complete);
-	dsim_info("%s: usage_count: %d, dispaud: %X, dphydsi: %X\n", __func__,
-		atomic_read(&dsim->dev->power.usage_count), readl(dispaud), readl(dphydsi));
-	mutex_unlock(&dsim->phy->mutex);
-
 	/* check whether the bootloader init has been done */
 	M20_MARK();
 	if (dsim->state == DSIM_STATE_INIT) {
 		if (dsim_reg_is_pll_stable(dsim->id)) {
 			dsim_info("dsim%d PLL is stabled in bootloader, so skip DSIM link/DPHY init.\n", dsim->id);
+			dsim->bootloader_initialized = true;
 			goto init_end;
 		}
 	}
@@ -847,7 +844,9 @@ static int dsim_enable(struct dsim_device *dsim)
 	dsim_reg_sw_reset(dsim->id);
 
 	M20_MARK();
-	dsim_reg_set_clocks(dsim->id, &dsim->clks, &dsim->lcd_info.dphy_pms, 1);
+	ret = dsim_reg_set_clocks(dsim->id, &dsim->clks, &dsim->lcd_info.dphy_pms, 1);
+	if (ret)
+		goto err_power;
 
 	M20_MARK();
 	dsim_reg_set_lanes(dsim->id, dsim->data_lane, 1);
@@ -856,25 +855,21 @@ static int dsim_enable(struct dsim_device *dsim)
 	dsim_reg_enable_word_clock(dsim->id, 1);
 
 	M20_MARK();
-	if (dsim_reg_init(dsim->id, &dsim->lcd_info, dsim->data_lane_cnt,
-				&dsim->clks) < 0) {
-		dsim_info("dsim_%d already enabled", dsim->id);
-		enable_irq(dsim->res.irq);
-		ret = -EBUSY;
-	} else {
+	ret = dsim_reg_init(dsim->id, &dsim->lcd_info, dsim->data_lane_cnt,
+			    &dsim->clks);
+	if (ret)
+		goto err_link;
 
-		dsim_info("dsim_%d enabled", dsim->id);
-		/* Panel reset should be set after LP-11 */
+	/* Panel reset should be set after LP-11. */
 #if defined(CONFIG_EXYNOS_DOZE)
-		if (IS_DOZE(dsim->doze_state))
-			dsim_info("%s: exit_doze\n", __func__);
-		else
-			dsim_reset_panel(dsim);
-#else
-		M20_MARK();
+	if (IS_DOZE(dsim->doze_state))
+		dsim_info("%s: exit_doze\n", __func__);
+	else
 		dsim_reset_panel(dsim);
+#else
+	M20_MARK();
+	dsim_reset_panel(dsim);
 #endif
-	}
 
 init_end:
 	M20_MARK();
@@ -887,8 +882,11 @@ init_end:
 	M20_MARK();
 
 	if (state != DSIM_STATE_INIT) {
-		dsim_info("Panel init commands are transfered\n");
-		call_panel_ops(dsim, displayon, dsim);
+		ret = call_panel_ops(dsim, displayon, dsim);
+		if (ret) {
+			dsim_disable(dsim);
+			return ret;
+		}
 	}
 
 exit:
@@ -897,6 +895,19 @@ exit:
 #endif
 	dsim_info("- %s\n", __func__);
 
+	return ret;
+
+err_link:
+	dsim_reg_stop(dsim->id, dsim->data_lane);
+err_power:
+	dsim_set_panel_power(dsim, false);
+	dphy_power_on(dsim, 0);
+err_pm:
+#if defined(CONFIG_PM)
+	pm_runtime_put_sync(dsim->dev);
+#else
+	dsim_runtime_suspend(dsim->dev);
+#endif
 	return ret;
 }
 
@@ -907,7 +918,7 @@ static int dsim_disable(struct dsim_device *dsim)
 
 	dsim_info("+ %s\n", __func__);
 
-	if (dsim->lcd_info.mode != DECON_VIDEO_MODE)
+	if (dsim->panel_probed && dsim->lcd_info.mode != DECON_VIDEO_MODE)
 		call_panel_ops(dsim, suspend, dsim);
 
 #if defined(CONFIG_EXYNOS_DOZE)
@@ -1492,6 +1503,10 @@ static int dsim_probe(struct platform_device *pdev)
 	platform_set_drvdata(pdev, dsim);
 	M20_MARK();
 	dsim_register_panel(dsim);
+	if (!dsim->panel_ops) {
+		ret = -ENODEV;
+		goto err_drvdata;
+	}
 	timer_setup(&dsim->cmd_timer, dsim_cmd_fail_detector, 0);
 
 #if defined(CONFIG_PM)
@@ -1501,12 +1516,16 @@ static int dsim_probe(struct platform_device *pdev)
 #if !defined(PHY_FRAMEWORK_DIS)
 	/* HACK */
 	M20_MARK();
-	phy_init(dsim->phy);
+	ret = phy_init(dsim->phy);
+	if (ret)
+		goto err_pm;
 #endif
 	dsim->state = DSIM_STATE_INIT;
 	dsim->continuous_underrun_max = 5;
 	M20_MARK();
-	dsim_enable(dsim);
+	ret = dsim_enable(dsim);
+	if (ret)
+		goto err_phy;
 
 	/* TODO: If you want to enable DSIM BIST mode. you must turn on LCD here */
 
@@ -1518,7 +1537,12 @@ static int dsim_probe(struct platform_device *pdev)
 	dsim_set_bist(dsim->id, true);
 #else
 	M20_MARK();
-	call_panel_ops(dsim, probe, dsim);
+	ret = call_panel_ops(dsim, probe, dsim);
+	if (ret) {
+		dsim_disable(dsim);
+		goto err_phy;
+	}
+	dsim->panel_probed = true;
 #endif
 
 	M20_MARK();
@@ -1535,13 +1559,30 @@ static int dsim_probe(struct platform_device *pdev)
 #endif
 
 	return 0;
+
+err_phy:
+#if !defined(PHY_FRAMEWORK_DIS)
+	phy_exit(dsim->phy);
+err_pm:
+#endif
+	pm_runtime_disable(dev);
+err_drvdata:
+	dsim_drvdata[dsim->id] = NULL;
+	platform_set_drvdata(pdev, NULL);
+	return dev_err_probe(dev, ret, "failed to initialize DSIM\n");
 }
 
 static int dsim_remove(struct platform_device *pdev)
 {
 	struct dsim_device *dsim = platform_get_drvdata(pdev);
 
+	device_remove_file(&pdev->dev, &dev_attr_cmd_rw);
+	dsim_disable(dsim);
+#if !defined(PHY_FRAMEWORK_DIS)
+	phy_exit(dsim->phy);
+#endif
 	pm_runtime_disable(&pdev->dev);
+	dsim_drvdata[dsim->id] = NULL;
 	mutex_destroy(&dsim->cmd_lock);
 	dsim_info("dsim%d driver removed\n", dsim->id);
 

@@ -20,16 +20,18 @@
 #include "dsim_panel.h"
 
 #include "hx8279d_wisdom_param.h"
-#include "dd.h"
 
 #define PANEL_STATE_SUSPENED	0
 #define PANEL_STATE_RESUMED	1
 #define PANEL_STATE_SUSPENDING	2
 
-#define DSI_WRITE(cmd, size)		do {				\
-	ret = dsim_write_hl_data(lcd, cmd, size);			\
-	if (ret < 0)							\
-		dev_info(&lcd->ld->dev, "%s: failed to write %s\n", __func__, #cmd);	\
+#define DSI_WRITE(cmd, error)		do {				\
+	ret = dsim_write_hl_data(lcd, cmd, ARRAY_SIZE(cmd));		\
+	if (ret < 0) {							\
+		dev_err(&lcd->ld->dev, "%s: failed to write %s: %d\n",	\
+			__func__, #cmd, ret);				\
+		goto error;						\
+	}								\
 } while (0)
 
 struct lcd_info {
@@ -62,7 +64,7 @@ static int dsim_write_hl_data(struct lcd_info *lcd, const u8 *cmd, u32 cmdsize)
 	int retry = 2;
 
 	if (!lcd->connected)
-		return ret;
+		return -ENODEV;
 
 try_write:
 	if (cmdsize == 1)
@@ -124,8 +126,8 @@ static int dsim_panel_set_brightness(struct lcd_info *lcd, int force)
 
 	bl_reg[1] = brightness_table[lcd->brightness];
 
-	DSI_WRITE(SEQ_TABLE_4, ARRAY_SIZE(SEQ_TABLE_4));
-	DSI_WRITE(bl_reg, ARRAY_SIZE(bl_reg));
+	DSI_WRITE(SEQ_TABLE_4, exit);
+	DSI_WRITE(bl_reg, exit);
 
 	dev_info(&lcd->ld->dev, "%s: %03d: %3d (0x%02x)\n", __func__, lcd->brightness, bl_reg[1], bl_reg[1]);
 
@@ -167,15 +169,16 @@ static int hx8279d_exit(struct lcd_info *lcd)
 
 	dev_info(&lcd->ld->dev, "%s\n", __func__);
 
-	DSI_WRITE(SEQ_TABLE_0, ARRAY_SIZE(SEQ_TABLE_0));
-	DSI_WRITE(SEQ_DISPLAY_OFF, ARRAY_SIZE(SEQ_DISPLAY_OFF));
+	DSI_WRITE(SEQ_TABLE_0, exit);
+	DSI_WRITE(SEQ_DISPLAY_OFF, exit);
 
 	msleep(50);
 
-	DSI_WRITE(SEQ_SLEEP_IN, ARRAY_SIZE(SEQ_SLEEP_IN));
+	DSI_WRITE(SEQ_SLEEP_IN, exit);
 
 	msleep(120);
 
+exit:
 	return ret;
 }
 
@@ -212,7 +215,7 @@ static int hx8279d_read_init_info(struct lcd_info *lcd)
 
 	dev_info(&lcd->ld->dev, "%s: %x\n", __func__, cpu_to_be32(lcd->id_info.value));
 
-	return 0;
+	return lcd->connected ? 0 : -ENODEV;
 }
 
 #if defined(CONFIG_SEC_FACTORY)
@@ -262,13 +265,14 @@ static int hx8279d_displayon(struct lcd_info *lcd)
 
 	dev_info(&lcd->ld->dev, "%s\n", __func__);
 
-	DSI_WRITE(SEQ_TABLE_0, ARRAY_SIZE(SEQ_TABLE_0));
-	DSI_WRITE(SEQ_DISPLAY_ON, ARRAY_SIZE(SEQ_DISPLAY_ON));
+	DSI_WRITE(SEQ_TABLE_0, exit);
+	DSI_WRITE(SEQ_DISPLAY_ON, exit);
 
 	msleep(40);
 
-	dsim_panel_set_brightness(lcd, 1);
+	ret = dsim_panel_set_brightness(lcd, 1);
 
+exit:
 	return ret;
 }
 
@@ -278,14 +282,14 @@ static int hx8279d_init(struct lcd_info *lcd)
 
 	dev_info(&lcd->ld->dev, "%s: ++ [0x%x]\n", __func__, cpu_to_be32(lcd->id_info.value));
 
-	DSI_WRITE(SEQ_TABLE_5, ARRAY_SIZE(SEQ_TABLE_5));
-	DSI_WRITE(SEQ_EOTP_DISABLE, ARRAY_SIZE(SEQ_EOTP_DISABLE));
-	DSI_WRITE(SEQ_TLPX_80NS, ARRAY_SIZE(SEQ_TLPX_80NS));
-	DSI_WRITE(SEQ_TABLE_0, ARRAY_SIZE(SEQ_TABLE_0));
-	DSI_WRITE(SEQ_SCREEN_OFF, ARRAY_SIZE(SEQ_SCREEN_OFF));
-	DSI_WRITE(SEQ_TABLE_4, ARRAY_SIZE(SEQ_TABLE_4));
-	DSI_WRITE(SEQ_BL_00, ARRAY_SIZE(SEQ_BL_00));
-	DSI_WRITE(SEQ_TABLE_0, ARRAY_SIZE(SEQ_TABLE_0));
+	DSI_WRITE(SEQ_TABLE_5, init_err);
+	DSI_WRITE(SEQ_EOTP_DISABLE, init_err);
+	DSI_WRITE(SEQ_TLPX_80NS, init_err);
+	DSI_WRITE(SEQ_TABLE_0, init_err);
+	DSI_WRITE(SEQ_SCREEN_OFF, init_err);
+	DSI_WRITE(SEQ_TABLE_4, init_err);
+	DSI_WRITE(SEQ_BL_00, init_err);
+	DSI_WRITE(SEQ_TABLE_0, init_err);
 
 #if defined(CONFIG_SEC_FACTORY)
 	hx8279d_read_id(lcd);
@@ -314,7 +318,8 @@ static int hx8279d_probe(struct lcd_info *lcd)
 	lcd->bd->props.max_brightness = EXTEND_BRIGHTNESS;
 	lcd->bd->props.brightness = UI_DEFAULT_BRIGHTNESS;
 
-	lcd->state = PANEL_STATE_RESUMED;
+	lcd->state = lcd->dsim->bootloader_initialized ?
+		PANEL_STATE_RESUMED : PANEL_STATE_SUSPENED;
 	lcd->tp_mode = 0;
 
 	ret = hx8279d_read_init_info(lcd);
@@ -323,7 +328,7 @@ static int hx8279d_probe(struct lcd_info *lcd)
 
 	dev_info(&lcd->ld->dev, "- %s\n", __func__);
 
-	return 0;
+	return ret;
 }
 
 static ssize_t lcd_type_show(struct device *dev,
@@ -388,61 +393,67 @@ static void lcd_init_sysfs(struct lcd_info *lcd)
 	ret = sysfs_create_group(&lcd->ld->dev.kobj, &lcd_sysfs_attr_group);
 	if (ret < 0)
 		dev_info(&lcd->ld->dev, "failed to add lcd sysfs\n");
-
-	init_debugfs_backlight(lcd->bd, brightness_table, NULL);
 }
 
 
+static int dsim_panel_displayon(struct dsim_device *dsim);
+
 static int dsim_panel_probe(struct dsim_device *dsim)
 {
-	int ret = 0;
+	int ret;
 	struct lcd_info *lcd;
 
-	dsim->priv.par = lcd = kzalloc(sizeof(struct lcd_info), GFP_KERNEL);
-	if (!lcd) {
-		pr_err("%s: failed to allocate for lcd\n", __func__);
-		ret = -ENOMEM;
-		goto probe_err;
-	}
-
-	lcd->ld = lcd_device_register("panel", dsim->dev, lcd, NULL);
-	if (IS_ERR(lcd->ld)) {
-		pr_err("%s: failed to register lcd device\n", __func__);
-		ret = PTR_ERR(lcd->ld);
-		goto probe_err;
-	}
-
-	lcd->bd = backlight_device_register("panel", dsim->dev, lcd, &panel_backlight_ops, NULL);
-	if (IS_ERR(lcd->bd)) {
-		pr_err("%s: failed to register backlight device\n", __func__);
-		ret = PTR_ERR(lcd->bd);
-		goto probe_err;
-	}
-
-	mutex_init(&lcd->lock);
+	lcd = devm_kzalloc(dsim->dev, sizeof(*lcd), GFP_KERNEL);
+	if (!lcd)
+		return -ENOMEM;
 
 	lcd->dsim = dsim;
+	mutex_init(&lcd->lock);
+
+	lcd->ld = devm_lcd_device_register(dsim->dev, "panel", dsim->dev, lcd, NULL);
+	if (IS_ERR(lcd->ld))
+		return PTR_ERR(lcd->ld);
+
+	lcd->bd = devm_backlight_device_register(dsim->dev, "panel", dsim->dev,
+						 lcd, &panel_backlight_ops, NULL);
+	if (IS_ERR(lcd->bd))
+		return PTR_ERR(lcd->bd);
+
 	ret = hx8279d_probe(lcd);
-	if (ret < 0)
-		dev_info(&lcd->ld->dev, "%s: failed to probe panel\n", __func__);
+	if (ret)
+		return ret;
+
+	dsim->priv.par = lcd;
+	if (!dsim->bootloader_initialized) {
+		ret = dsim_panel_displayon(dsim);
+		if (ret) {
+			dsim->priv.par = NULL;
+			return ret;
+		}
+	}
 
 	lcd_init_sysfs(lcd);
 
 	dev_info(&lcd->ld->dev, "%s: %s: done\n", kbasename(__FILE__), __func__);
-probe_err:
-	return ret;
+	return 0;
 }
 
 static int dsim_panel_displayon(struct dsim_device *dsim)
 {
 	struct lcd_info *lcd = dsim->priv.par;
+	int ret;
 
 	dev_info(&lcd->ld->dev, "+ %s: %d\n", __func__, lcd->state);
 
-	if (lcd->state == PANEL_STATE_SUSPENED)
-		hx8279d_init(lcd);
+	if (lcd->state == PANEL_STATE_SUSPENED) {
+		ret = hx8279d_init(lcd);
+		if (ret)
+			return ret;
+	}
 
-	hx8279d_displayon(lcd);
+	ret = hx8279d_displayon(lcd);
+	if (ret)
+		return ret;
 
 	mutex_lock(&lcd->lock);
 	lcd->state = PANEL_STATE_RESUMED;

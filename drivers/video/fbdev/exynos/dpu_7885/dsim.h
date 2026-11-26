@@ -210,6 +210,8 @@ struct dsim_device {
 	spinlock_t slock;
 
 	struct dsim_lcd_driver *panel_ops;
+	bool bootloader_initialized;
+	bool panel_probed;
 	struct decon_lcd lcd_info;
 
 	struct panel_private priv;
@@ -378,7 +380,7 @@ void dsim_reg_set_cmd_transfer_mode(u32 id, u32 lp);
 #if defined(CONFIG_EXYNOS_DOZE)
 int dsim_doze(struct dsim_device *dsim);
 int dsim_doze_suspend(struct dsim_device *dsim);
-void dphy_power_on(struct dsim_device *dsim, int on);
+int dphy_power_on(struct dsim_device *dsim, int on);
 #endif
 #define DSIM_IOC_ENTER_ULPS		_IOW('D', 0, u32)
 #define DSIM_IOC_GET_LCD_INFO		_IOW('D', 5, struct decon_lcd *)

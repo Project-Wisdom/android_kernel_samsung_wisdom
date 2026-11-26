@@ -6,6 +6,7 @@
  * Real temperatures feed passive ACPM cooling at 91 C and independent
  * software/hardware critical trips at 115 C.
  */
+#include <linux/devfreq.h>
 #include <linux/io.h>
 #include <linux/math64.h>
 #include <linux/module.h>
@@ -51,10 +52,10 @@ struct m20_tmu_zone {
 	struct exynos7885_tmu_sensor *sensor;
 	int ntrips;
 	int temp[M20_TMU_MAX_TRIPS];
-	unsigned long state[M20_TMU_MAX_TRIPS];
 	unsigned int max_khz[M20_TMU_MAX_TRIPS];
 	unsigned int cpu;
 	bool ect;
+	bool gpu;
 	bool of_cooling;
 };
 
@@ -137,7 +138,7 @@ static bool m20_tmu_cooling_matches(struct thermal_zone_device *tz,
 	struct m20_tmu_zone *zone = tz->devdata;
 	const char *name;
 
-	if (!strcmp(tz->type, "G3D"))
+	if (zone->gpu)
 		name = "thermal-gpufreq-0";
 	else if (zone->of_cooling) {
 		struct device_node *cpu = of_get_cpu_node(zone->cpu, NULL);
@@ -169,6 +170,21 @@ static unsigned long m20_tmu_cpu_state(unsigned int cpu, unsigned int khz)
 	return state;
 }
 
+static unsigned long exynos7885_gpu_state(struct thermal_cooling_device *cdev,
+					 unsigned int khz, unsigned long max)
+{
+	const struct devfreq *df = cdev->devdata;
+	unsigned long state = 0;
+	unsigned int i;
+
+	if (!df || !df->profile->freq_table)
+		return max;
+	for (i = 0; i < df->profile->max_state; i++)
+		if (df->profile->freq_table[i] > khz * 1000UL)
+			state++;
+	return state;
+}
+
 static int m20_tmu_bind(struct thermal_zone_device *tz,
 			struct thermal_cooling_device *cdev)
 {
@@ -185,9 +201,11 @@ static int m20_tmu_bind(struct thermal_zone_device *tz,
 		return thermal_zone_bind_cooling_device(tz, 0, cdev, max, 0,
 							THERMAL_WEIGHT_DEFAULT);
 	for (i = 0; i < zone->ntrips - 1; i++) {
-		/* cpufreq is registered by now (it owns this cooling device). */
-		zone->state[i] = m20_tmu_cpu_state(zone->cpu, zone->max_khz[i]);
-		st = min(zone->state[i], max);
+		if (zone->gpu)
+			st = exynos7885_gpu_state(cdev, zone->max_khz[i], max);
+		else
+			st = m20_tmu_cpu_state(zone->cpu, zone->max_khz[i]);
+		st = min(st, max);
 		dev_dbg(&tz->device, "%s trip %d %d C cap %u kHz state %lu\n",
 			 tz->type, i, zone->temp[i] / 1000, zone->max_khz[i], st);
 		ret = thermal_zone_bind_cooling_device(tz, i, cdev, st, st,
@@ -223,9 +241,10 @@ static void m20_tmu_zone_setup(struct device *dev, struct m20_tmu_zone *zone,
 	zone->temp[0] = TMU_PASSIVE_TEMP;
 	zone->temp[1] = TMU_CRIT_TEMP;
 	zone->cpu = strcmp(name, "BIG") ? 0 : 6;
+	zone->gpu = !strcmp(name, "G3D");
 
 	block = ect_get_block(BLOCK_AP_THERMAL);
-	if (!block || !strcmp(name, "G3D"))
+	if (!block || (zone->gpu && !zone->of_cooling))
 		goto out;
 	fn = ect_ap_thermal_get_function(block, (char *)name);
 	if (!fn) {

@@ -14,6 +14,7 @@
 #include <linux/delay.h>
 #include <linux/sort.h>
 #include <linux/devfreq.h>
+#include <linux/of.h>
 #include <linux/pm_qos.h>
 #include <linux/thermal.h>
 #include <linux/pm_opp.h>
@@ -250,13 +251,15 @@ static DEVICE_ATTR_RW(dvfs_max_lock);
 static int m20_gpu_devfreq_register(struct kbase_device *kbdev)
 {
 	struct device *dev = kbdev->dev;
-	unsigned int rates[32], max_khz;
+	unsigned int rates[32], max_khz, board_max;
 	int n, i, opps = 0, ret;
 
 	/* Stock caps G3D at this chip's ECT MINMAX maximum (gpu_max_clock_limit). */
 	max_khz = exynos_acpm_get_max_khz("dvfs_g3d");
 	if (!max_khz)
 		max_khz = M20_G3D_MAX;
+	if (!of_property_read_u32(dev->of_node, "gpu_max_clock_limit", &board_max))
+		max_khz = min(max_khz, board_max);
 	n = exynos_acpm_get_rate_table(M20_G3D_DOM, rates, ARRAY_SIZE(rates));
 	if (n <= 0)
 		return n ? n : -ENODATA;
@@ -293,7 +296,7 @@ static int m20_gpu_devfreq_register(struct kbase_device *kbdev)
 		dev_err(dev, "m20 gpu devfreq: cooling registration failed\n");
 	} else {
 		m20_cdev = thermal_cooling_device_register("thermal-gpufreq-0",
-							   NULL, &m20_cool_ops);
+							   m20_df, &m20_cool_ops);
 		if (IS_ERR(m20_cdev)) {
 			dev_err(dev, "m20 gpu devfreq: cooling registration failed\n");
 			m20_cdev = NULL;

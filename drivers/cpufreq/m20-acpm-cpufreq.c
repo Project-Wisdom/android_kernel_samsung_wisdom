@@ -51,6 +51,7 @@ struct m20_cluster {
 	unsigned int first_cpu, last_cpu;
 	unsigned int min_khz, max_khz;
 	unsigned int board_max_khz;
+	unsigned int table_min_khz;
 	const char *ect_name;
 	struct cpufreq_frequency_table *table;
 	/* 4.4 interactive-governor compatibility (powerhint.json, init rc). */
@@ -93,6 +94,7 @@ static struct m20_cluster *m20_cluster_of(unsigned int cpu)
 static int m20_build_table(struct m20_cluster *cl)
 {
 	unsigned int rates[M20_MAX_LEVELS];
+	unsigned int minimum = cl->table_min_khz ?: cl->min_khz;
 	int levels, i, n = 0;
 
 	if (cl->table)
@@ -111,7 +113,7 @@ static int m20_build_table(struct m20_cluster *cl)
 	if (!cl->table)
 		return -ENOMEM;
 	for (i = 0; i < levels; i++) {
-		if (rates[i] < cl->min_khz || rates[i] > cl->max_khz)
+		if (rates[i] < minimum || rates[i] > cl->max_khz)
 			continue;
 		if (n && cl->table[n - 1].frequency == rates[i])
 			continue;
@@ -430,6 +432,10 @@ static int __init wisdom_read_cpu_limits(struct device_node *root)
 			return ret;
 		cl->mif_len = count / 2;
 		cl->mif = wisdom_mif_tables[i];
+		/* Stock ECT can cool below the default userspace floor. */
+		cl->table_min_khz = cl->mif[cl->mif_len - 1][0];
+		if (!cl->table_min_khz || cl->table_min_khz > cl->min_khz)
+			return -EINVAL;
 	}
 	return 0;
 }
@@ -483,10 +489,19 @@ static int __init m20_cpufreq_register(void)
 
 		for (i = 0; i < ARRAY_SIZE(cpus); i++) {
 			struct cpufreq_policy *policy = cpufreq_cpu_get(cpus[i]);
+			struct m20_cluster *cl;
 
 			if (!policy)
 				continue;
-			m20_boost_init(policy, policy->driver_data);
+			cl = policy->driver_data;
+			if (of_bindings) {
+				ret = freq_qos_update_request(policy->min_freq_req,
+							      cl->min_khz);
+				if (ret < 0)
+					pr_warn("wisdom: failed to set CPU%u minimum: %d\n",
+						cpus[i], ret);
+			}
+			m20_boost_init(policy, cl);
 			cpufreq_cpu_put(policy);
 		}
 	}

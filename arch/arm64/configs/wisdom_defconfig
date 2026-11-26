@@ -278,7 +278,7 @@ CONFIG_CFG80211=y
 CONFIG_RFKILL=y
 CONFIG_NFC=y
 CONFIG_DEVTMPFS=y
-CONFIG_EXTRA_FIRMWARE="exynos7885_acpm_fvp.fw epen/w9019_wisdom.fw"
+CONFIG_EXTRA_FIRMWARE="exynos7885_acpm_fvp.fw epen/w9019_wisdom.fw tsp_zinitix/zt7548_wisdom.fw"
 CONFIG_EXTRA_FIRMWARE_DIR="firmware/samsung"
 CONFIG_FW_LOADER_USER_HELPER=y
 # CONFIG_FW_CACHE is not set

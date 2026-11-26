@@ -1,0 +1,14 @@
+Samsung Exynos7885 CPU and graphics thermal sensor bank
+
+Required properties:
+
+- compatible: "samsung,exynos7885-tmu-bank"
+- reg: Two regions in order, the shared CPU TMU followed by the G3D TMU.
+- #thermal-sensor-cells: Must be 1. The sensor index is 0 for the big CPU
+  zone, 1 for the little CPU zone, or 2 for the graphics zone. The first
+  two indices select the same temperature measurement. They represent
+  different thermal zones and cooling policy.
+
+The CPUs and graphics hardware each have a hardware cutoff. The operating
+system supplies the software trip points, polling intervals and cooling maps
+through the thermal zones that reference this device.

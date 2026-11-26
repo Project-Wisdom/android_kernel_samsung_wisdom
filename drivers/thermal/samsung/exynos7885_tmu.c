@@ -31,7 +31,7 @@
 #define TMU_PASSIVE_TEMP 91000
 #define TMU_CRIT_TEMP 115000
 
-struct m20_tmu_sensor {
+struct exynos7885_tmu_sensor {
 	void __iomem *base;
 	u32 trim;
 	int error1;
@@ -48,7 +48,7 @@ struct m20_tmu_sensor {
  * cpufreq cooling state for that range's max_frequency, plus 115 C.
  */
 struct m20_tmu_zone {
-	struct m20_tmu_sensor *sensor;
+	struct exynos7885_tmu_sensor *sensor;
 	int ntrips;
 	int temp[M20_TMU_MAX_TRIPS];
 	unsigned long state[M20_TMU_MAX_TRIPS];
@@ -58,15 +58,14 @@ struct m20_tmu_zone {
 };
 
 struct m20_tmu {
-	struct m20_tmu_sensor sensors[2];
+	struct exynos7885_tmu_sensor sensors[2];
 	struct m20_tmu_zone zdata[3];
 	struct thermal_zone_device *zones[3];
 };
 
-static int m20_tmu_get_temp(struct thermal_zone_device *tz, int *temp)
+static int exynos7885_tmu_read_temp(void *data, int *temp)
 {
-	struct m20_tmu_zone *zone = tz->devdata;
-	struct m20_tmu_sensor *sensor = zone->sensor;
+	struct exynos7885_tmu_sensor *sensor = data;
 	int code;
 
 	if (!(readl(sensor->base + TMU_CONTROL) & TMU_CORE_ENABLE))
@@ -83,6 +82,13 @@ static int m20_tmu_get_temp(struct thermal_zone_device *tz, int *temp)
 	if (*temp < -40000 || *temp > 150000)
 		return -ERANGE;
 	return 0;
+}
+
+static int m20_tmu_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	struct m20_tmu_zone *zone = tz->devdata;
+
+	return exynos7885_tmu_read_temp(zone->sensor, temp);
 }
 
 static int m20_tmu_trip_type(struct thermal_zone_device *tz, int trip,
@@ -254,8 +260,8 @@ static struct thermal_zone_device_ops m20_tmu_ops = {
 	.get_crit_temp = m20_tmu_crit_temp,
 };
 
-static int m20_tmu_init_sensor(struct platform_device *pdev,
-			       struct m20_tmu_sensor *sensor, int index)
+static int exynos7885_tmu_init_sensor(struct platform_device *pdev,
+			       struct exynos7885_tmu_sensor *sensor, int index)
 {
 	u32 control, control1, trim1, value;
 	int critical_code;
@@ -333,7 +339,7 @@ static int m20_tmu_probe(struct platform_device *pdev)
 	if (!tmu)
 		return -ENOMEM;
 	for (i = 0; i < ARRAY_SIZE(tmu->sensors); i++) {
-		ret = m20_tmu_init_sensor(pdev, &tmu->sensors[i], i);
+		ret = exynos7885_tmu_init_sensor(pdev, &tmu->sensors[i], i);
 		if (ret)
 			return ret;
 	}
@@ -368,15 +374,67 @@ static int m20_tmu_remove(struct platform_device *pdev)
 	return 0;
 }
 
+static const struct thermal_zone_of_device_ops exynos7885_tmu_bank_ops = {
+	.get_temp = exynos7885_tmu_read_temp,
+};
+
+static int exynos7885_tmu_bank_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct exynos7885_tmu_sensor *sensors;
+	struct thermal_zone_device *tz;
+	static const u8 zone_to_sensor[] = { 0, 0, 1 };
+	unsigned int i;
+	int ret;
+
+	sensors = devm_kcalloc(dev, 2, sizeof(*sensors), GFP_KERNEL);
+	if (!sensors)
+		return -ENOMEM;
+
+	for (i = 0; i < 2; i++) {
+		ret = exynos7885_tmu_init_sensor(pdev, &sensors[i], i);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to initialize TMU %u\n", i);
+	}
+
+	/* BIG and LITTLE share one MMIO sensor, while G3D has its own. */
+	for (i = 0; i < ARRAY_SIZE(zone_to_sensor); i++) {
+		tz = devm_thermal_zone_of_sensor_register(dev, i,
+				&sensors[zone_to_sensor[i]], &exynos7885_tmu_bank_ops);
+		if (IS_ERR(tz))
+			return dev_err_probe(dev, PTR_ERR(tz),
+					     "failed to register TMU zone %u\n", i);
+	}
+
+	return 0;
+}
+
+static int exynos7885_tmu_probe(struct platform_device *pdev)
+{
+	if (of_device_is_compatible(pdev->dev.of_node, "samsung,exynos7885-tmu-bank"))
+		return exynos7885_tmu_bank_probe(pdev);
+
+	return m20_tmu_probe(pdev);
+}
+
+static int exynos7885_tmu_remove(struct platform_device *pdev)
+{
+	if (!platform_get_drvdata(pdev))
+		return 0; /* DT sensor registrations are device-managed. */
+
+	return m20_tmu_remove(pdev);
+}
+
 static const struct of_device_id m20_tmu_match[] = {
+	{ .compatible = "samsung,exynos7885-tmu-bank" },
 	{ .compatible = "samsung,exynos7904-tmu" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, m20_tmu_match);
 
 static struct platform_driver m20_tmu_driver = {
-	.probe = m20_tmu_probe,
-	.remove = m20_tmu_remove,
+	.probe = exynos7885_tmu_probe,
+	.remove = exynos7885_tmu_remove,
 	.driver = {
 		.name = "exynos7904-tmu",
 		.of_match_table = m20_tmu_match,

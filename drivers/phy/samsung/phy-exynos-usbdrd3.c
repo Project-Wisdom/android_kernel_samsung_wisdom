@@ -25,6 +25,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
+#include <linux/string.h>
 #include <linux/usb/samsung_usb.h>
 #include <linux/usb/otg.h>
 #if IS_ENABLED(CONFIG_EXYNOS_OTP)
@@ -733,37 +734,65 @@ static int exynos_usbdrd_fill_hstune_param(struct exynos_usbdrd_phy *phy_drd,
 	struct device *dev = phy_drd->dev;
 	struct device_node *child = NULL;
 	struct exynos_usb_tune_param *hs_tune_param;
-	size_t size = sizeof(struct exynos_usb_tune_param);
 	int ret;
 	u32 res[2];
+	u32 tune_count;
 	u32 param_index = 0;
 	const char *name;
 
-	ret = of_property_read_u32_array(node, "hs_tune_cnt", &res[0], 1);
+	ret = of_property_read_u32(node, "hs_tune_cnt", &tune_count);
+	if (ret) {
+		dev_err(dev, "failed to read hs tune count\n");
+		return ret;
+	}
 
-	dev_info(dev, "%s hs tune cnt = %d\n", __func__, res[0]);
+	if (!tune_count || tune_count > ARRAY_SIZE(phy_drd->hs_tune_param_value)) {
+		dev_err(dev, "invalid hs tune count %u\n", tune_count);
+		return -EINVAL;
+	}
 
-	hs_tune_param = devm_kzalloc(dev, size*res[0], GFP_KERNEL);
+	dev_info(dev, "%s hs tune cnt = %u\n", __func__, tune_count);
+
+	hs_tune_param = devm_kcalloc(dev, (size_t)tune_count + 1,
+				     sizeof(*hs_tune_param), GFP_KERNEL);
+	if (!hs_tune_param)
+		return -ENOMEM;
 	phy_drd->usbphy_info.tune_param = hs_tune_param;
 
 	for_each_child_of_node(node, child) {
+		if (param_index >= tune_count) {
+			dev_err(dev, "hs tune count does not match child nodes\n");
+			of_node_put(child);
+			return -EINVAL;
+		}
+
 		ret = of_property_read_string(child, "tune_name", &name);
-		if (ret == 0) {
-			memcpy(hs_tune_param[param_index].name, name, strlen(name));
-		} else {
+		if (ret) {
 			dev_err(dev, "failed to read hs tune name from %s node\n", child->name);
+			of_node_put(child);
 			return ret;
+		}
+		if (strscpy(hs_tune_param[param_index].name, name,
+			    sizeof(hs_tune_param[param_index].name)) < 0) {
+			dev_err(dev, "hs tune name too long in %s node\n", child->name);
+			of_node_put(child);
+			return -EINVAL;
 		}
 
 		ret = of_property_read_u32_array(child, "tune_value", res, 2);
-		if (ret == 0) {
-			phy_drd->hs_tune_param_value[param_index][0] = res[0];
-			phy_drd->hs_tune_param_value[param_index][1] = res[1];
-		} else {
+		if (ret) {
 			dev_err(dev, "failed to read hs tune value from %s node\n", child->name);
+			of_node_put(child);
 			return -EINVAL;
 		}
+		phy_drd->hs_tune_param_value[param_index][0] = res[0];
+		phy_drd->hs_tune_param_value[param_index][1] = res[1];
 		param_index++;
+	}
+
+	if (param_index != tune_count) {
+		dev_err(dev, "hs tune count does not match child nodes\n");
+		return -EINVAL;
 	}
 
 	hs_tune_param[param_index].value = EXYNOS_USB_TUNE_LAST;
@@ -780,36 +809,64 @@ static int exynos_usbdrd_fill_sstune_param(struct exynos_usbdrd_phy *phy_drd,
 	struct device *dev = phy_drd->dev;
 	struct device_node *child = NULL;
 	struct exynos_usb_tune_param *ss_tune_param;
-	size_t size = sizeof(struct exynos_usb_tune_param);
 	int ret;
 	u32 res[2];
+	u32 tune_count;
 	u32 param_index = 0;
 	const char *name;
 
-	ret = of_property_read_u32_array(node, "ss_tune_cnt", &res[0], 1);
+	ret = of_property_read_u32(node, "ss_tune_cnt", &tune_count);
+	if (ret) {
+		dev_err(dev, "failed to read ss tune count\n");
+		return ret;
+	}
 
-	dev_info(dev, "%s ss tune cnt = %d\n", __func__, res[0]);
+	if (!tune_count || tune_count > ARRAY_SIZE(phy_drd->ss_tune_param_value)) {
+		dev_err(dev, "invalid ss tune count %u\n", tune_count);
+		return -EINVAL;
+	}
 
-	ss_tune_param = devm_kzalloc(dev, size*res[0], GFP_KERNEL);
+	dev_info(dev, "%s ss tune cnt = %u\n", __func__, tune_count);
+
+	ss_tune_param = devm_kcalloc(dev, (size_t)tune_count + 1,
+				     sizeof(*ss_tune_param), GFP_KERNEL);
+	if (!ss_tune_param)
+		return -ENOMEM;
 	phy_drd->usbphy_sub_info.tune_param = ss_tune_param;
 	for_each_child_of_node(node, child) {
+		if (param_index >= tune_count) {
+			dev_err(dev, "ss tune count does not match child nodes\n");
+			of_node_put(child);
+			return -EINVAL;
+		}
+
 		ret = of_property_read_string(child, "tune_name", &name);
-		if (ret == 0)
-			memcpy(ss_tune_param[param_index].name, name, strlen(name));
-		else {
+		if (ret) {
 			dev_err(dev, "failed to read ss tune name from %s node\n", child->name);
+			of_node_put(child);
 			return ret;
+		}
+		if (strscpy(ss_tune_param[param_index].name, name,
+			    sizeof(ss_tune_param[param_index].name)) < 0) {
+			dev_err(dev, "ss tune name too long in %s node\n", child->name);
+			of_node_put(child);
+			return -EINVAL;
 		}
 
 		ret = of_property_read_u32_array(child, "tune_value", res, 2);
-		if (ret == 0) {
-			phy_drd->ss_tune_param_value[param_index][0] = res[0];
-			phy_drd->ss_tune_param_value[param_index][1] = res[1];
-		} else {
+		if (ret) {
 			dev_err(dev, "failed to read ss tune value from %s node\n", child->name);
+			of_node_put(child);
 			return -EINVAL;
 		}
+		phy_drd->ss_tune_param_value[param_index][0] = res[0];
+		phy_drd->ss_tune_param_value[param_index][1] = res[1];
 		param_index++;
+	}
+
+	if (param_index != tune_count) {
+		dev_err(dev, "ss tune count does not match child nodes\n");
+		return -EINVAL;
 	}
 
 	ss_tune_param[param_index].value = EXYNOS_USB_TUNE_LAST;
@@ -933,9 +990,10 @@ static int exynos_usbdrd_get_sub_phyinfo(struct exynos_usbdrd_phy *phy_drd)
 	tune_node = of_parse_phandle(dev->of_node, "ss_tune_param", 0);
 	if (tune_node != NULL) {
 		ret = exynos_usbdrd_fill_sstune_param(phy_drd, tune_node);
+		of_node_put(tune_node);
 		if (ret < 0) {
 			dev_err(dev, "can't fill super speed tuning param\n");
-			return -EINVAL;
+			return ret;
 		}
 	}
 
@@ -1026,9 +1084,10 @@ static int exynos_usbdrd_get_phyinfo(struct exynos_usbdrd_phy *phy_drd)
 	tune_node = of_parse_phandle(dev->of_node, "hs_tune_param", 0);
 	if (tune_node != NULL) {
 		ret = exynos_usbdrd_fill_hstune_param(phy_drd, tune_node);
+		of_node_put(tune_node);
 		if (ret < 0) {
 			dev_err(dev, "can't fill high speed tuning param\n");
-			return -EINVAL;
+			return ret;
 		}
 	} else {
 		dev_info(dev, "don't need usbphy tuning param for high speed\n");
@@ -1214,6 +1273,9 @@ static void exynos_usbdrd_utmi_tune(struct exynos_usbdrd_phy *phy_drd,
 {
 	struct exynos_usb_tune_param *hs_tune_param = phy_drd->usbphy_info.tune_param;
 	int i;
+
+	if (!hs_tune_param)
+		return;
 
 	/* phy_state: 1 = host, 0 = device (4.4 passed the OTG state, >= A_IDLE meant host) */
 	if (phy_state) {
@@ -1507,7 +1569,7 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
 	if (gpio_is_valid(phy_drd->phy_port)) {
 		dev_err(dev, "PHY CON Selection OK\n");
 
-		ret = gpio_request(phy_drd->phy_port, "PHY_CON");
+		ret = devm_gpio_request(dev, phy_drd->phy_port, "PHY_CON");
 		if (ret)
 			dev_err(dev, "fail to request gpio %s:%d\n", "PHY_CON", ret);
 		else
@@ -1520,15 +1582,21 @@ static int exynos_usbdrd_phy_probe(struct platform_device *pdev)
 		if (ret) {
 			res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
 			phy_drd->reg_phy2 = devm_ioremap_resource(dev, res);
-			if (IS_ERR(phy_drd->reg_phy2))
-				return PTR_ERR(phy_drd->reg_phy2);
+			if (IS_ERR(phy_drd->reg_phy2)) {
+				ret = PTR_ERR(phy_drd->reg_phy2);
+				goto err;
+			}
 
 			res = platform_get_resource(pdev, IORESOURCE_MEM, 2);
 			phy_drd->reg_phy3 = devm_ioremap_resource(dev, res);
-			if (IS_ERR(phy_drd->reg_phy3))
-				return PTR_ERR(phy_drd->reg_phy3);
+			if (IS_ERR(phy_drd->reg_phy3)) {
+				ret = PTR_ERR(phy_drd->reg_phy3);
+				goto err;
+			}
 
-			exynos_usbdrd_get_sub_phyinfo(phy_drd);
+			ret = exynos_usbdrd_get_sub_phyinfo(phy_drd);
+			if (ret)
+				goto err;
 		} else {
 			dev_err(dev, "It has not the other phy\n");
 		}

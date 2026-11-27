@@ -1376,7 +1376,8 @@ static void g2d_timeout_handler(struct timer_list *t)
 
 static int g2d_init_clock(struct device *dev, struct g2d1shot_dev *g2d_dev)
 {
-	g2d_dev->clock = devm_clk_get(dev, "gate");
+	/* Completion can schedule the next job from IRQ context. */
+	g2d_dev->clock = devm_clk_get_prepared(dev, "gate");
 	if (IS_ERR(g2d_dev->clock)) {
 		dev_err(dev, "Failed to get clock (%ld)\n",
 					PTR_ERR(g2d_dev->clock));
@@ -1397,17 +1398,17 @@ static int g2d_get_hw_version(struct device *dev, struct g2d1shot_dev *g2d_dev)
 		return ret;
 	}
 
-	ret = clk_prepare_enable(g2d_dev->clock);
+	ret = clk_enable(g2d_dev->clock);
 	if (!ret) {
 		g2d_dev->version = g2d_hw_read_version(g2d_dev);
 		dev_info(dev, "G2D version : %#010x\n", g2d_dev->version);
 
-		clk_disable_unprepare(g2d_dev->clock);
+		clk_disable(g2d_dev->clock);
 	}
 
 	pm_runtime_put(dev);
 
-	return 0;
+	return ret;
 }
 
 static int g2d_populate_dt(struct g2d1shot_dev *g2d_dev)

@@ -23,6 +23,8 @@
 #include <linux/i2c.h>
 #include <linux/miscdevice.h>
 #include <linux/interrupt.h>
+#include <linux/irq.h>
+#include <linux/kernel_stat.h>
 #include <linux/semaphore.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
@@ -718,6 +720,10 @@ struct bt532_ts_info {
 	unsigned int wet_count;
 	bool wet_mode;
 	unsigned int comm_err_count;
+#if ESD_TIMER_INTERVAL
+	int last_point_ack;
+	int gpio_after_point_ack;
+#endif
 	u16 pressed_x[MAX_SUPPORTED_FINGER_NUM];
 	u16 pressed_y[MAX_SUPPORTED_FINGER_NUM];
 	long prox_power_off;
@@ -896,14 +902,16 @@ static inline s32 write_cmd(struct i2c_client *client, u16 reg)
 
 retry:
 	ret = i2c_master_send(client , (u8 *)&reg , 2);
-	if (ret < 0) {
-		usleep_range(1 * 1000, 1 * 1000);
-
-		if (++count < 8)
+	if (ret != sizeof(reg)) {
+		if (++count < 8) {
+			usleep_range(1000, 1000);
 			goto retry;
+		}
 
 		info->comm_err_count++;
-		return ret;
+		dev_err_ratelimited(&client->dev, "command %#06x transfer returned %d\n",
+				    reg, ret);
+		return ret < 0 ? ret : -EIO;
 	}
 
 	usleep_range(DELAY_FOR_POST_TRANSCATION, DELAY_FOR_POST_TRANSCATION);
@@ -1164,6 +1172,7 @@ static bool ts_get_raw_data(struct bt532_ts_info *info)
 static bool ts_read_coord(struct bt532_ts_info *info)
 {
 	struct i2c_client *client = info->client;
+	int ret;
 	int retry_cnt;
 	u16* u16_point_info;
 	int i;
@@ -1314,8 +1323,12 @@ out:
 		return false;
 	}
 #endif
-	write_cmd(info->client, BT532_CLEAR_INT_STATUS_CMD);
-	return true;
+	ret = write_cmd(client, BT532_CLEAR_INT_STATUS_CMD);
+#if ESD_TIMER_INTERVAL
+	info->last_point_ack = ret;
+	info->gpio_after_point_ack = gpio_get_value(info->pdata->gpio_int);
+#endif
+	return ret == I2C_SUCCESS;
 }
 
 #if ESD_TIMER_INTERVAL
@@ -1365,15 +1378,26 @@ static void ts_tmr_work(struct work_struct *work)
 	struct bt532_ts_info *info =
 				container_of(work, struct bt532_ts_info, tmr_work);
 	struct i2c_client *client = info->client;
+	struct irq_data *irq_data;
 
 #if defined(TSP_VERBOSE_DEBUG)
 	input_info(true, &client->dev, "tmr queue work ++\n");
 #endif
 
 	if(down_trylock(&info->work_lock)) {
-		input_err(true, &client->dev, "%s: Failed to occupy work lock\n", __func__);
+		dev_warn_ratelimited(&client->dev,
+				     "ESD timeout: work lock busy, state=%d gpio=%d\n",
+				     READ_ONCE(info->work_state),
+				     gpio_get_value(info->pdata->gpio_int));
 		esd_timer_start(CHECK_ESD_TIMER, info);
 
+		return;
+	}
+
+	/* An IRQ may have renewed the watchdog after the work was queued. */
+	if (timer_pending(&info->esd_timeout_tmr) || info->irq <= 0 ||
+	    READ_ONCE(info->stopping) || info->sleep_mode) {
+		up(&info->work_lock);
 		return;
 	}
 
@@ -1384,6 +1408,14 @@ static void ts_tmr_work(struct work_struct *work)
 
 		return;
 	}
+	irq_data = irq_get_irq_data(info->irq);
+	dev_warn_ratelimited(&client->dev,
+			     "ESD reset: irq=%d count=%u masked=%d gpio=%d last_ack=%d gpio_after_ack=%d comm_errors=%u\n",
+			     info->irq, kstat_irqs_usr(info->irq),
+			     irq_data ? irqd_irq_masked(irq_data) : -1,
+			     gpio_get_value(info->pdata->gpio_int),
+			     info->last_point_ack, info->gpio_after_point_ack,
+			     info->comm_err_count);
 	info->work_state = ESD_TIMER;
 
 	disable_irq(info->irq);
@@ -2080,7 +2112,8 @@ static bool mini_init_touch(struct bt532_ts_info *info)
 
 	/* read garbage data */
 	for (i = 0; i < 10; i++) {
-		write_cmd(client, BT532_CLEAR_INT_STATUS_CMD);
+		if (write_cmd(client, BT532_CLEAR_INT_STATUS_CMD) != I2C_SUCCESS)
+			goto fail_mini_init;
 		usleep_range(10, 10);
 	}
 
@@ -2250,7 +2283,7 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 #ifdef SUPPORTED_PALM_TOUCH
 	u32	minor_w;
 #endif
-	u16 ic_status;
+	u16 ic_status = 0;
 	char location[7] = "";
 	int ret;
 
@@ -2287,13 +2320,13 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 	esd_timer_stop(info);
 #endif
 
-	read_data(client, BT532_DEBUG_REG, (u8 *)&ic_status, 2);
-	if(zinitix_bit_test(ic_status, DEF_DEVICE_STATUS_WATER_MODE)) {
+	ret = read_data(client, BT532_DEBUG_REG, (u8 *)&ic_status, 2);
+	if (ret >= 0 && zinitix_bit_test(ic_status, DEF_DEVICE_STATUS_WATER_MODE)) {
 		if (!info->wet_mode) {
 			info->wet_count++;
 			info->wet_mode = true;
 		}
-	} else {
+	} else if (ret >= 0) {
 		info->wet_mode = false;
 	}
 
@@ -2411,7 +2444,8 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 	}
 
 #ifdef GLOVE_MODE
-	if (info->glove_touch != zinitix_bit_test(ic_status, BIT_GLOVE_TOUCH)) {
+	if (ret >= 0 &&
+	    info->glove_touch != zinitix_bit_test(ic_status, BIT_GLOVE_TOUCH)) {
 		info->glove_touch = zinitix_bit_test(ic_status, BIT_GLOVE_TOUCH);
 		input_report_switch(info->input_dev, SW_GLOVE, info->glove_touch);
 	}
@@ -9506,6 +9540,8 @@ static int bt532_ts_probe(struct i2c_client *client,
 	}
 
 	esd_timer_init(info);
+	info->last_point_ack = -ENODATA;
+	info->gpio_after_point_ack = -1;
 #endif
 	sema_init(&info->work_lock, 1);
 

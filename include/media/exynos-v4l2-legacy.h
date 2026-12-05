@@ -192,6 +192,10 @@ static inline long exynos_legacy_fmt_default(struct file *file, void *fh,
 	return 0;
 }
 
+#define EXYNOS_LEGACY_G_FMT32 _IOWR('V', 4, struct exynos_legacy_format32)
+#define EXYNOS_LEGACY_S_FMT32 _IOWR('V', 5, struct exynos_legacy_format32)
+#define EXYNOS_LEGACY_TRY_FMT32 _IOWR('V', 64, struct exynos_legacy_format32)
+
 static inline long exynos_legacy_format_ioctl(struct file *file,
 					     unsigned int cmd,
 					     unsigned long arg,
@@ -200,20 +204,37 @@ static inline long exynos_legacy_format_ioctl(struct file *file,
 	struct video_device *vdev = video_devdata(file);
 	const struct v4l2_ioctl_ops *ops = vdev->ioctl_ops;
 	struct exynos_legacy_format old;
+	struct exynos_legacy_format32 old32;
 	struct v4l2_format fmt;
 	int (*callback)(struct file *, void *, struct v4l2_format *) = NULL;
-	bool output, multi;
+	bool output, multi, is32 = false;
+	unsigned int nr;
 	int ret;
 
-	*handled = cmd == EXYNOS_LEGACY_G_FMT || cmd == EXYNOS_LEGACY_S_FMT ||
-		cmd == EXYNOS_LEGACY_TRY_FMT;
-	if (!*handled)
+	if (cmd == EXYNOS_LEGACY_G_FMT || cmd == EXYNOS_LEGACY_S_FMT ||
+	    cmd == EXYNOS_LEGACY_TRY_FMT) {
+		*handled = true;
+	} else if (cmd == EXYNOS_LEGACY_G_FMT32 || cmd == EXYNOS_LEGACY_S_FMT32 ||
+		   cmd == EXYNOS_LEGACY_TRY_FMT32) {
+		*handled = true;
+		is32 = true;
+	} else {
+		*handled = false;
 		return -ENOIOCTLCMD;
+	}
 	if (!video_is_registered(vdev))
 		return -ENODEV;
-	if (copy_from_user(&old, (void __user *)arg, sizeof(old)))
+	nr = _IOC_NR(cmd);
+	if (is32) {
+		if (copy_from_user(&old32, (void __user *)arg, sizeof(old32)))
+			return -EFAULT;
+		memset(&old, 0, sizeof(old));
+		old.type = old32.type;
+		memcpy(&old.fmt, &old32.fmt, sizeof(old32.fmt));
+	} else if (copy_from_user(&old, (void __user *)arg, sizeof(old))) {
 		return -EFAULT;
-	ret = exynos_format_from_legacy(&fmt, &old, cmd != EXYNOS_LEGACY_G_FMT);
+	}
+	ret = exynos_format_from_legacy(&fmt, &old, nr != 4);
 	if (ret)
 		return ret;
 	output = V4L2_TYPE_IS_OUTPUT(fmt.type);
@@ -221,11 +242,11 @@ static inline long exynos_legacy_format_ioctl(struct file *file,
 	if ((output && vdev->vfl_dir == VFL_DIR_RX) ||
 	    (!output && vdev->vfl_dir == VFL_DIR_TX))
 		return -EINVAL;
-	if (cmd == EXYNOS_LEGACY_G_FMT)
+	if (nr == 4)
 		callback = multi ? (output ? ops->vidioc_g_fmt_vid_out_mplane :
 			ops->vidioc_g_fmt_vid_cap_mplane) :
 			(output ? ops->vidioc_g_fmt_vid_out : ops->vidioc_g_fmt_vid_cap);
-	else if (cmd == EXYNOS_LEGACY_S_FMT)
+	else if (nr == 5)
 		callback = multi ? (output ? ops->vidioc_s_fmt_vid_out_mplane :
 			ops->vidioc_s_fmt_vid_cap_mplane) :
 			(output ? ops->vidioc_s_fmt_vid_out : ops->vidioc_s_fmt_vid_cap);
@@ -237,7 +258,7 @@ static inline long exynos_legacy_format_ioctl(struct file *file,
 		return -ENOTTY;
 	if (vdev->lock && mutex_lock_interruptible(vdev->lock))
 		return -ERESTARTSYS;
-	if (cmd == EXYNOS_LEGACY_S_FMT && vdev->prio) {
+	if (nr == 5 && vdev->prio) {
 		struct v4l2_fh *fh = file->private_data;
 
 		ret = v4l2_prio_check(vdev->prio, fh->prio);
@@ -253,6 +274,12 @@ unlock:
 	ret = exynos_format_to_legacy(&old, &fmt);
 	if (ret)
 		return ret;
+	if (is32) {
+		old32.type = old.type;
+		memcpy(&old32.fmt, &old.fmt, sizeof(old32.fmt));
+		return copy_to_user((void __user *)arg, &old32, sizeof(old32)) ?
+			-EFAULT : 0;
+	}
 	return copy_to_user((void __user *)arg, &old, sizeof(old)) ? -EFAULT : 0;
 }
 

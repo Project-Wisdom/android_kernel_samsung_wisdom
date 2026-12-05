@@ -433,9 +433,20 @@ static int ss310ap_shutdown(struct modem_ctl *mc)
 	}
 
 exit:
+#ifdef CONFIG_CP_PMUCAL
+	if (cal_cp_status() > 0) {
+		mbox_set_interrupt(MCU_CP, mc->int_cp_wakeup);
+		msleep(5);
+		mif_disable_irq(&mc->irq_cp_wdt);
+		mif_disable_irq(&mc->irq_cp_fail);
+		exynos_pmu_shared_reg_enable();
+		cal_cp_reset_assert();
+		exynos_pmu_shared_reg_disable();
+		mbox_sw_reset(MCU_CP);
+	}
+#else
 	mbox_set_interrupt(MCU_CP, mc->int_cp_wakeup);
 	msleep(5);
-#ifndef CONFIG_CP_PMUCAL
 	exynos_set_cp_power_onoff(CP_POWER_OFF);
 #endif
 	mif_err("---\n");

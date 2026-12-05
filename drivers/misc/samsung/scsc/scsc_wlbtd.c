@@ -285,21 +285,22 @@ error_complete:
  * Here you can define some constraints for the attributes so Linux will
  * validate them for you.
  */
-static struct nla_policy policies[] = {
+static const struct nla_policy policies[__ATTR_MAX] = {
 	[ATTR_STR] = { .type = NLA_STRING, },
 	[ATTR_INT] = { .type = NLA_U32, },
 };
 
-static struct nla_policy policy_sable[] = {
+static const struct nla_policy policy_sable[__ATTR_MAX] = {
+	[ATTR_STR] = { .type = NLA_STRING, },
 	[ATTR_INT] = { .type = NLA_U16, },
 	[ATTR_INT8] = { .type = NLA_U8, },
 };
 
-static struct nla_policy policies_build_type[] = {
+static const struct nla_policy policies_build_type[__ATTR_MAX] = {
 	[ATTR_STR] = { .type = NLA_STRING, },
 };
 
-static struct nla_policy policy_write_file[] = {
+static const struct nla_policy policy_write_file[__ATTR_MAX] = {
 	[ATTR_PATH] = { .type = NLA_STRING, },
 	[ATTR_CONTENT] = { .type = NLA_STRING, },
 };
@@ -307,32 +308,40 @@ static struct nla_policy policy_write_file[] = {
 /**
  * Actual message type definition.
  */
-struct genl_ops scsc_ops[] = {
+static const struct genl_ops scsc_ops[] = {
 	{
 		.cmd = EVENT_SCSC,
 		.flags = 0,
+		.maxattr = __ATTR_MAX - 1,
 		.policy = policies,
+		.validate = GENL_DONT_VALIDATE_STRICT,
 		.doit = msg_from_wlbtd_cb,
 		.dumpit = NULL,
 	},
 	{
 		.cmd = EVENT_SYSTEM_PROPERTY,
 		.flags = 0,
+		.maxattr = __ATTR_MAX - 1,
 		.policy = policies_build_type,
+		.validate = GENL_DONT_VALIDATE_STRICT,
 		.doit = msg_from_wlbtd_build_type_cb,
 		.dumpit = NULL,
 	},
 	{
 		.cmd = EVENT_SABLE,
 		.flags = 0,
+		.maxattr = __ATTR_MAX - 1,
 		.policy = policy_sable,
+		.validate = GENL_DONT_VALIDATE_STRICT,
 		.doit = msg_from_wlbtd_sable_cb,
 		.dumpit = NULL,
 	},
 	{
 		.cmd = EVENT_WRITE_FILE,
 		.flags = 0,
+		.maxattr = __ATTR_MAX - 1,
 		.policy = policy_write_file,
+		.validate = GENL_DONT_VALIDATE_STRICT,
 		.doit = msg_from_wlbtd_write_file_cb,
 		.dumpit = NULL,
 	},
@@ -340,11 +349,15 @@ struct genl_ops scsc_ops[] = {
 
 /* The netlink family */
 static struct genl_family scsc_nlfamily = {
-	.id = GENL_ID_GENERATE, /* Don't bother with a hardcoded ID */
 	.name = "scsc_mdp_family",     /* Have users key off the name instead */
 	.hdrsize = 0,           /* No private header */
 	.version = 1,
-	.maxattr = __ATTR_MAX,
+	.maxattr = __ATTR_MAX - 1,
+	.module = THIS_MODULE,
+	.ops = scsc_ops,
+	.n_ops = ARRAY_SIZE(scsc_ops),
+	.mcgrps = scsc_mcgrp,
+	.n_mcgrps = ARRAY_SIZE(scsc_mcgrp),
 };
 
 int scsc_wlbtd_get_and_print_build_type(void)
@@ -395,8 +408,11 @@ int scsc_wlbtd_get_and_print_build_type(void)
 	rc = genlmsg_multicast_allns(&scsc_nlfamily, skb, 0, 0, GFP_KERNEL);
 
 	if (rc) {
-		SCSC_TAG_ERR(WLBTD, "failed to send message. rc = %d\n", rc);
-		goto error;
+		if (rc == -ESRCH)
+			SCSC_TAG_WARNING(WLBTD, "WLBTD not running ?\n");
+		else
+			SCSC_TAG_ERR(WLBTD, "failed to send message. rc = %d\n", rc);
+		goto done;
 	}
 
 	SCSC_TAG_DEBUG(WLBTD, "async end\n");
@@ -405,15 +421,6 @@ done:
 	return rc;
 
 error:
-	if (rc == -ESRCH) {
-		/* If no one registered to scsc_mdp_mcgrp (e.g. in case wlbtd
-		 * is not running) genlmsg_multicast_allns returns -ESRCH.
-		 * Ignore and return.
-		 */
-		SCSC_TAG_WARNING(WLBTD, "WLBTD not running ?\n");
-		wake_unlock(&wlbtd_wakelock);
-		return rc;
-	}
 	/* free skb */
 	nlmsg_free(skb);
 	wake_unlock(&wlbtd_wakelock);
@@ -737,8 +744,7 @@ int scsc_wlbtd_init(void)
 	init_completion(&write_file_done);
 
 	/* register the family so that wlbtd can bind */
-	r = genl_register_family_with_ops_groups(&scsc_nlfamily, scsc_ops,
-			scsc_mcgrp);
+	r = genl_register_family(&scsc_nlfamily);
 	if (r) {
 		SCSC_TAG_ERR(WLBTD, "Failed to register family. (%d)\n", r);
 		return -1;

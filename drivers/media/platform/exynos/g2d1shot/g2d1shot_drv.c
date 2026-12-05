@@ -54,15 +54,18 @@ static void g2d_pm_qos_remove_cpufreq(struct g2d_qos_reqs *reqs)
 static void g2d_pm_qos_update_devfreq(struct g2d_qos_reqs *reqs,
 				int pm_qos_class, u32 freq)
 {
-	exynos_acpm_vote(pm_qos_class == PM_QOS_BUS_THROUGHPUT ? 0 : 1,
-			 ACPM_VOTER_G2D, freq);
+	/* Only vote MIF: voting partial G2D load on INT without devfreq_int
+	 * downclocks the entire SoC INT bus from its 533 MHz boot OPP.
+	 */
+	if (pm_qos_class == PM_QOS_BUS_THROUGHPUT)
+		exynos_acpm_vote(0, ACPM_VOTER_G2D, freq);
 }
 
 static void g2d_pm_qos_remove_devfreq(struct g2d_qos_reqs *reqs,
 				int pm_qos_class)
 {
-	exynos_acpm_vote(pm_qos_class == PM_QOS_BUS_THROUGHPUT ? 0 : 1,
-			 ACPM_VOTER_G2D, 0);
+	if (pm_qos_class == PM_QOS_BUS_THROUGHPUT)
+		exynos_acpm_vote(0, ACPM_VOTER_G2D, 0);
 }
 
 #define g2d_pm_qos_remove_all(g2d_ctx)	\

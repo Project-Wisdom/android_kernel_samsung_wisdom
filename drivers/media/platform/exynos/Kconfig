@@ -16,7 +16,7 @@ config EXYNOS_MEDIA_DEVICE
 
 config VIDEO_EXYNOS_FIMC_LEGACY
 	bool "Exynos FIMC-IS legacy camera driver (M20 set)"
-	depends on VIDEO_EXYNOS && EXYNOS_MEDIA_DEVICE && I2C && OF
+	depends on VIDEO_EXYNOS && EXYNOS_MEDIA_DEVICE && I2C && OF && !VIDEO_EXYNOS_FIMC_IS2
 	select VIDEOBUF2_DMA_SG
 	select VIDEOBUF2_DMA_CONTIG
 	help
@@ -24,7 +24,17 @@ config VIDEO_EXYNOS_FIMC_LEGACY
 	  the m20lte build set. Compile-tested only; needs the FIMC-IS
 	  firmware blob via request_firmware.
 
+config VIDEO_EXYNOS_FIMC_IS2
+	bool "Exynos FIMC-IS2 camera driver (Wisdom MCD_V2 / Android 11 ABI)"
+	depends on VIDEO_EXYNOS && EXYNOS_MEDIA_DEVICE && I2C && OF
+	select VIDEOBUF2_DMA_SG
+	select VIDEOBUF2_DMA_CONTIG
+	help
+	  Port of the Samsung 4.4 fimc-is2 driver for SM-P205 (wisdom),
+	  matching the Android 11 libexynoscamera3.so and 2021 DDK/RTA ABI.
+
 source "drivers/media/platform/exynos/fimc-legacy/Kconfig"
+source "drivers/media/platform/exynos/fimc-is2/Kconfig"
 source "drivers/media/platform/exynos/smfc/Kconfig"
 source "drivers/media/platform/exynos/scaler/Kconfig"
 source "drivers/media/platform/exynos/g2d1shot/Kconfig"

@@ -37,10 +37,34 @@ static struct s5p_mfc_fmt *mfc_enc_find_format(struct v4l2_format *f, unsigned i
 	return NULL;
 }
 
-static struct v4l2_queryctrl *mfc_enc_get_ctrl(int id)
+/* Newer Exynos OpenMAX uses mainline IDs with the same MFC values. */
+static u32 mfc_enc_legacy_ctrl_id(u32 id)
+{
+	switch (id) {
+	case MFC_MAINLINE_HEVC_MIN_QP:
+		return V4L2_CID_MPEG_VIDEO_HEVC_MIN_QP;
+	case MFC_MAINLINE_HEVC_MAX_QP:
+		return V4L2_CID_MPEG_VIDEO_HEVC_MAX_QP;
+	case MFC_MAINLINE_HEVC_I_FRAME_QP:
+		return V4L2_CID_MPEG_VIDEO_HEVC_I_FRAME_QP;
+	case MFC_MAINLINE_HEVC_P_FRAME_QP:
+		return V4L2_CID_MPEG_VIDEO_HEVC_P_FRAME_QP;
+	case MFC_MAINLINE_HEVC_B_FRAME_QP:
+		return V4L2_CID_MPEG_VIDEO_HEVC_B_FRAME_QP;
+	case MFC_MAINLINE_HEVC_PROFILE:
+		return V4L2_CID_MPEG_VIDEO_HEVC_PROFILE;
+	case MFC_MAINLINE_HEVC_LEVEL:
+		return V4L2_CID_MPEG_VIDEO_HEVC_LEVEL;
+	default:
+		return id;
+	}
+}
+
+static struct v4l2_queryctrl *mfc_enc_get_ctrl(u32 id)
 {
 	unsigned long i;
 
+	id = mfc_enc_legacy_ctrl_id(id);
 	for (i = 0; i < NUM_CTRLS; ++i)
 		if (id == controls[i].id)
 			return &controls[i];
@@ -707,11 +731,13 @@ static int vidioc_queryctrl(struct file *file, void *priv,
 			    struct v4l2_queryctrl *qc)
 {
 	struct v4l2_queryctrl *c;
+	u32 id = qc->id;
 
-	c = mfc_enc_get_ctrl(qc->id);
+	c = mfc_enc_get_ctrl(id);
 	if (!c)
 		return -EINVAL;
 	*qc = *c;
+	qc->id = id;
 	return 0;
 }
 
@@ -899,7 +925,7 @@ static int mfc_enc_set_param(struct s5p_mfc_ctx *ctx, struct v4l2_control *ctrl)
 	struct s5p_mfc_enc_params *p = &enc->params;
 	int ret = 0;
 
-	switch (ctrl->id) {
+	switch (mfc_enc_legacy_ctrl_id(ctrl->id)) {
 	case V4L2_CID_MPEG_VIDEO_GOP_SIZE:
 		p->gop_size = ctrl->value;
 		break;

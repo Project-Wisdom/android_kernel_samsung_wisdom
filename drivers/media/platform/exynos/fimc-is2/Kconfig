@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: GPL-2.0
+# Resolved wisdom (SM-P205) symbol set of the Samsung 4.4 fimc-is2 driver
+# (ISP v6.20.0, MCD_V2 vendor, CAMERA_WXS_V00: S5K4HA rear + DW9808 + S5K5E9 front).
+
+config EXYNOS_FIMC_IS2
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config FIMC_IS_V6_20_0
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config EXYNOS_DEVICE_MIPI_CSIS_VER3
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config CSIS_V5_0
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config USE_CSI_DMAOUT_FEATURE
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config USE_DIRECT_IS_CONTROL
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config USE_HW_API_COMMON
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config USE_SENSOR_GROUP
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config MC_SCALER_V4_20
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config CAMERA_MC_SCALER_VER2_USE
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config CAMERA_TDNR_VER2_USE
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config VENDER_MCD_V2
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config CAMERA_WXS_V00
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config FIMC_IS_DDK_DATA_LOAD
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config CAMERA_CIS_4HA_OBJ
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config CAMERA_CIS_5E9_OBJ
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2
+
+config CAMERA_ACT_DW9808_OBJ
+	def_bool y
+	depends on VIDEO_EXYNOS_FIMC_IS2

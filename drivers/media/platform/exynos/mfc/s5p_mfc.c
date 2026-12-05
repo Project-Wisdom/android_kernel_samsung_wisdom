@@ -19,6 +19,7 @@
 #include <linux/debugfs.h>
 #include <linux/seq_file.h>
 #include <linux/reboot.h>
+#include <media/exynos-v4l2-legacy.h>
 
 #include "s5p_mfc_common.h"
 
@@ -816,13 +817,112 @@ static int s5p_mfc_mmap(struct file *file, struct vm_area_struct *vma)
 	return ret;
 }
 
+/*
+ * Source-built OMX codecs pass a standard 8-plane struct v4l2_format (204B on
+ * 32-bit, 208B on 64-bit) into Samsung's stock 17-plane libexynosv4l2.so,
+ * which issues EXYNOS_LEGACY_*_FMT[32] (376B/384B). Handle those before
+ * video_usercopy so only 204B/208B are touched and callers' stack canaries
+ * remain intact.
+ */
+struct s5p_mfc_std_format32 {
+	u32 type;
+	union {
+		struct v4l2_pix_format_mplane pix_mp;
+		u8 raw_data[200];
+	} fmt;
+} __packed;
+
+static long s5p_mfc_std_fmt32_ioctl(struct file *file, unsigned int nr,
+				    unsigned long arg)
+{
+	struct video_device *vdev = video_devdata(file);
+	const struct v4l2_ioctl_ops *ops = vdev->ioctl_ops;
+	struct s5p_mfc_std_format32 f32;
+	struct v4l2_format fmt;
+	int (*callback)(struct file *, void *, struct v4l2_format *) = NULL;
+	bool out, mp;
+	int ret;
+
+	BUILD_BUG_ON(sizeof(struct s5p_mfc_std_format32) != 204);
+	BUILD_BUG_ON(offsetof(struct s5p_mfc_std_format32,
+			      fmt.pix_mp.num_planes) != 0xb8);
+
+	if (!video_is_registered(vdev))
+		return -ENODEV;
+	if (copy_from_user(&f32, (void __user *)arg, sizeof(f32)))
+		return -EFAULT;
+
+	memset(&fmt, 0, sizeof(fmt));
+	fmt.type = f32.type;
+	memcpy(&fmt.fmt, &f32.fmt, sizeof(f32.fmt));
+
+	out = V4L2_TYPE_IS_OUTPUT(fmt.type);
+	mp = V4L2_TYPE_IS_MULTIPLANAR(fmt.type);
+	if (nr == 4)
+		callback = mp ? (out ? ops->vidioc_g_fmt_vid_out_mplane :
+				       ops->vidioc_g_fmt_vid_cap_mplane) :
+				(out ? ops->vidioc_g_fmt_vid_out :
+				       ops->vidioc_g_fmt_vid_cap);
+	else if (nr == 5)
+		callback = mp ? (out ? ops->vidioc_s_fmt_vid_out_mplane :
+				       ops->vidioc_s_fmt_vid_cap_mplane) :
+				(out ? ops->vidioc_s_fmt_vid_out :
+				       ops->vidioc_s_fmt_vid_cap);
+	else
+		callback = mp ? (out ? ops->vidioc_try_fmt_vid_out_mplane :
+				       ops->vidioc_try_fmt_vid_cap_mplane) :
+				(out ? ops->vidioc_try_fmt_vid_out :
+				       ops->vidioc_try_fmt_vid_cap);
+	if (!callback)
+		return -ENOTTY;
+
+	if (vdev->lock && mutex_lock_interruptible(vdev->lock))
+		return -ERESTARTSYS;
+	if (nr == 5 && vdev->prio) {
+		struct v4l2_fh *fh = file->private_data;
+
+		ret = v4l2_prio_check(vdev->prio, fh->prio);
+		if (ret)
+			goto unlock;
+	}
+	ret = callback(file, file->private_data, &fmt);
+unlock:
+	if (vdev->lock)
+		mutex_unlock(vdev->lock);
+	if (ret)
+		return ret;
+
+	f32.type = fmt.type;
+	memcpy(&f32.fmt, &fmt.fmt, sizeof(f32.fmt));
+	return copy_to_user((void __user *)arg, &f32, sizeof(f32)) ? -EFAULT : 0;
+}
+
+static long s5p_mfc_unlocked_ioctl(struct file *file, unsigned int cmd,
+				   unsigned long arg)
+{
+	switch (cmd) {
+	case EXYNOS_LEGACY_G_FMT32:
+	case EXYNOS_LEGACY_S_FMT32:
+	case EXYNOS_LEGACY_TRY_FMT32:
+		return s5p_mfc_std_fmt32_ioctl(file, _IOC_NR(cmd), arg);
+	case EXYNOS_LEGACY_G_FMT:
+		return video_ioctl2(file, VIDIOC_G_FMT, arg);
+	case EXYNOS_LEGACY_S_FMT:
+		return video_ioctl2(file, VIDIOC_S_FMT, arg);
+	case EXYNOS_LEGACY_TRY_FMT:
+		return video_ioctl2(file, VIDIOC_TRY_FMT, arg);
+	default:
+		return video_ioctl2(file, cmd, arg);
+	}
+}
+
 /* v4l2 ops */
 static const struct v4l2_file_operations s5p_mfc_fops = {
 	.owner = THIS_MODULE,
 	.open = s5p_mfc_open,
 	.release = s5p_mfc_release,
 	.poll = s5p_mfc_poll,
-	.unlocked_ioctl = video_ioctl2,
+	.unlocked_ioctl = s5p_mfc_unlocked_ioctl,
 	.mmap = s5p_mfc_mmap,
 };
 

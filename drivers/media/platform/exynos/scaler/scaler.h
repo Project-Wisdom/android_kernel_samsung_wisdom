@@ -27,6 +27,7 @@
 #include <media/v4l2-ctrls.h>
 #include <media/m2m1shot.h>
 #include <linux/iommu.h>
+#include <linux/file.h>
 #include <linux/dma-fence.h>
 #include <linux/sync_file.h>
 #include <media/videobuf2-dma-contig.h>
@@ -462,6 +463,8 @@ struct sc_ctx {
 	struct v4l2_fh			fh;
 	bool				stopping;
 	struct mutex			fence_lock;
+	u64				fence_context;
+	atomic_t			fence_seqno;
 	u32				flip_rot_cfg; /* SCALER_ROT_CFG */
 	enum sc_blend_op		bl_op;
 	u32				dith;

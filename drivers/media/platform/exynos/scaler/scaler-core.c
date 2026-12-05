@@ -56,7 +56,102 @@ struct vb2_sc_buffer {
 	ktime_t ktime;
 	struct work_struct work;
 	struct dma_fence *acquire_fence;
+	struct dma_fence *release_fence;
+	struct dma_fence *pending_acquire_fence;
+	struct dma_fence *pending_release_fence;
 };
+
+struct sc_fence {
+	struct dma_fence base;
+	spinlock_t lock;
+};
+
+static const char *sc_fence_driver_name(struct dma_fence *f)
+{
+	return MODULE_NAME;
+}
+
+static const char *sc_fence_timeline_name(struct dma_fence *f)
+{
+	return "exynos-scaler";
+}
+
+static const struct dma_fence_ops sc_fence_ops = {
+	.get_driver_name = sc_fence_driver_name,
+	.get_timeline_name = sc_fence_timeline_name,
+};
+
+static struct dma_fence *sc_create_fence(struct sc_ctx *ctx)
+{
+	struct sc_fence *sf = kzalloc(sizeof(*sf), GFP_KERNEL);
+
+	if (!sf)
+		return NULL;
+	spin_lock_init(&sf->lock);
+	dma_fence_init(&sf->base, &sc_fence_ops, &sf->lock,
+		       ctx->fence_context,
+		       (unsigned int)atomic_inc_return(&ctx->fence_seqno));
+	return &sf->base;
+}
+
+static void sc_signal_release_fence(struct vb2_sc_buffer *svb, int err)
+{
+	struct dma_fence *fence = xchg(&svb->release_fence, NULL);
+
+	if (!fence)
+		return;
+	if (err)
+		dma_fence_set_error(fence, err);
+	dma_fence_signal(fence);
+	dma_fence_put(fence);
+}
+
+static void sc_clear_pending_fences(struct vb2_sc_buffer *svb)
+{
+	struct dma_fence *fence;
+
+	fence = xchg(&svb->pending_acquire_fence, NULL);
+	dma_fence_put(fence);
+
+	fence = xchg(&svb->pending_release_fence, NULL);
+	if (fence) {
+		dma_fence_set_error(fence, -EIO);
+		dma_fence_signal(fence);
+		dma_fence_put(fence);
+	}
+}
+
+static void sc_drop_vq_pending_fences(struct vb2_queue *vq)
+{
+	unsigned int i;
+
+	if (!vq)
+		return;
+	for (i = 0; i < vq->num_buffers; i++) {
+		struct vb2_sc_buffer *svb;
+
+		if (!vq->bufs[i])
+			continue;
+		svb = container_of(to_vb2_v4l2_buffer(vq->bufs[i]),
+				   struct vb2_sc_buffer, mb.vb);
+		sc_clear_pending_fences(svb);
+	}
+}
+
+static void sc_buf_done(struct vb2_buffer *vb, enum vb2_buffer_state state)
+{
+	struct vb2_sc_buffer *svb = container_of(to_vb2_v4l2_buffer(vb),
+						 struct vb2_sc_buffer, mb.vb);
+
+	sc_signal_release_fence(svb, state == VB2_BUF_STATE_ERROR ? -EIO : 0);
+	vb2_buffer_done(vb, state);
+}
+
+static void sc_m2m_buf_done(struct vb2_v4l2_buffer *vb,
+			    enum vb2_buffer_state state)
+{
+	sc_buf_done(&vb->vb2_buf, state);
+}
 
 static const struct sc_fmt sc_formats[] = {
 	{
@@ -739,7 +834,7 @@ static void sc_queue_ready(struct vb2_sc_buffer *svb, bool failed)
 
 	mutex_lock(&ctx->fence_lock);
 	if (failed || ctx->stopping) {
-		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
+		sc_buf_done(vb, VB2_BUF_STATE_ERROR);
 	} else {
 		/* The producer fence must complete before consumer cache ownership. */
 		sc_buf_sync_prepare(vb);
@@ -771,8 +866,11 @@ static int sc_vb2_buf_init(struct vb2_buffer *vb)
 	struct vb2_sc_buffer *svb = container_of(to_vb2_v4l2_buffer(vb),
 						struct vb2_sc_buffer, mb.vb);
 
+	/*
+	 * __prepare_dmabuf() invokes buf_init() on DMABUF reacquire during QBUF;
+	 * do not clear fence fields here.
+	 */
 	INIT_WORK(&svb->work, sc_fence_work);
-	svb->acquire_fence = NULL;
 	return 0;
 }
 
@@ -780,6 +878,12 @@ static int sc_vb2_buf_init(struct vb2_buffer *vb)
 static int sc_v4l2_reqbufs(struct file *file, void *fh,
 			 struct v4l2_requestbuffers *reqbufs)
 {
+	struct sc_ctx *ctx = fh_to_sc_ctx(fh);
+
+	if (reqbufs->count == 0)
+		sc_drop_vq_pending_fences(
+			v4l2_m2m_get_vq(ctx->m2m_ctx, reqbufs->type));
+
 	return v4l2_m2m_ioctl_reqbufs(file, fh, reqbufs);
 }
 
@@ -791,12 +895,34 @@ static int sc_v4l2_querybuf(struct file *file, void *fh,
 	return v4l2_m2m_querybuf(file, ctx->m2m_ctx, buf);
 }
 
+/* Exynos HWC/FIMC fence wrappers reject fds 0..2; avoid handing them out. */
+static int sc_get_valid_fd(void)
+{
+	int reserved[3] = { -1, -1, -1 };
+	int idx = 0;
+	int fd;
+
+	while (idx < ARRAY_SIZE(reserved)) {
+		fd = get_unused_fd_flags(O_CLOEXEC);
+		if (fd < 0 || fd >= 3)
+			break;
+		reserved[idx++] = fd;
+	}
+	while (idx-- > 0)
+		put_unused_fd(reserved[idx]);
+	return fd;
+}
+
 static int sc_v4l2_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 {
 	struct sc_ctx *ctx = fh_to_sc_ctx(fh);
 	struct vb2_queue *vq;
 	struct vb2_sc_buffer *svb;
 	struct dma_fence *fence = NULL;
+	struct dma_fence *out_fence = NULL;
+	struct sync_file *sync_file = NULL;
+	bool use_sync = !!(buf->flags & 0x8000);
+	int out_fd = -1;
 	int ret;
 
 	if (buf->type != V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE &&
@@ -810,23 +936,59 @@ static int sc_v4l2_qbuf(struct file *file, void *fh, struct v4l2_buffer *buf)
 	svb = container_of(to_vb2_v4l2_buffer(vq->bufs[buf->index]),
 				struct vb2_sc_buffer, mb.vb);
 	/* Samsung 4.4 puts an acquire sync-file fd in v4l2_buffer.reserved.
-	 * It overlaps native request_fd, but USE_SYNC is an input-only hint.
+	 * It overlaps native request_fd, and USE_SYNC also requests an
+	 * out-fence sync-file fd in v4l2_buffer.reserved on return.
 	 */
-	if ((buf->flags & 0x8000) && buf->request_fd >= 0) {
+	if (use_sync && buf->request_fd >= 0) {
 		fence = sync_file_get_fence(buf->request_fd);
 		if (!fence)
 			return -EINVAL;
 	}
-	if (svb->acquire_fence) {
+	if (svb->acquire_fence || svb->release_fence ||
+	    svb->pending_acquire_fence || svb->pending_release_fence) {
 		dma_fence_put(fence);
 		return -EBUSY;
 	}
-	svb->acquire_fence = fence;
+	if (use_sync) {
+		out_fence = sc_create_fence(ctx);
+		if (!out_fence) {
+			dma_fence_put(fence);
+			return -ENOMEM;
+		}
+		sync_file = sync_file_create(out_fence);
+		if (!sync_file) {
+			dma_fence_put(out_fence);
+			dma_fence_put(fence);
+			return -ENOMEM;
+		}
+		out_fd = sc_get_valid_fd();
+		if (out_fd < 0) {
+			fput(sync_file->file);
+			dma_fence_put(out_fence);
+			dma_fence_put(fence);
+			return out_fd;
+		}
+	}
+	svb->pending_acquire_fence = fence;
+	svb->pending_release_fence = out_fence;
 	buf->flags &= ~0x8000;
 	buf->request_fd = 0;
 	ret = v4l2_m2m_ioctl_qbuf(file, fh, buf);
-	if (ret)
+	if (ret) {
+		if (out_fd >= 0) {
+			put_unused_fd(out_fd);
+			fput(sync_file->file);
+			dma_fence_put(xchg(&svb->pending_release_fence, NULL));
+			dma_fence_put(xchg(&svb->release_fence, NULL));
+			buf->request_fd = -1;
+		}
+		dma_fence_put(xchg(&svb->pending_acquire_fence, NULL));
 		dma_fence_put(xchg(&svb->acquire_fence, NULL));
+	} else if (out_fd >= 0) {
+		fd_install(out_fd, sync_file->file);
+		/* v4l2_m2m_ioctl_qbuf -> __fill_v4l2_buffer zeroes request_fd; write out_fd after. */
+		buf->request_fd = out_fd;
+	}
 	return ret;
 }
 
@@ -1650,8 +1812,13 @@ static int sc_vb2_buf_prepare(struct vb2_buffer *vb)
 		if (offset > size || frame->bytesused[i] > size - offset)
 			return -EINVAL;
 		if (V4L2_TYPE_IS_OUTPUT(vb->type)) {
-			if (vb2_get_plane_payload(vb, i) < offset ||
-			    frame->bytesused[i] > vb2_get_plane_payload(vb, i) - offset)
+			/*
+			 * Exynos libacryl passes bytesused sized to the vertical source
+			 * crop rather than the full width * height image when cropping
+			 * on OUTPUT_MPLANE. Full DMA-BUF bounds are already enforced by
+			 * frame->bytesused[i] > size - offset above.
+			 */
+			if (vb2_get_plane_payload(vb, i) < offset)
 				return -EINVAL;
 		} else {
 			vb2_set_plane_payload(vb, i, offset + frame->bytesused[i]);
@@ -1673,6 +1840,11 @@ static void sc_vb2_buf_queue(struct vb2_buffer *vb)
 	struct vb2_sc_buffer *svb = container_of(to_vb2_v4l2_buffer(vb),
 						struct vb2_sc_buffer, mb.vb);
 
+	if (!svb->acquire_fence)
+		svb->acquire_fence = xchg(&svb->pending_acquire_fence, NULL);
+	if (!svb->release_fence)
+		svb->release_fence = xchg(&svb->pending_release_fence, NULL);
+
 	if (svb->acquire_fence)
 		queue_work(ctx->sc_dev->fence_wq, &svb->work);
 	else
@@ -1682,11 +1854,18 @@ static void sc_vb2_buf_queue(struct vb2_buffer *vb)
 
 static void sc_vb2_buf_cleanup(struct vb2_buffer *vb)
 {
-	struct vb2_sc_buffer *svb = container_of(to_vb2_v4l2_buffer(vb),
-						struct vb2_sc_buffer, mb.vb);
+	struct vb2_sc_buffer *svb;
 
-	cancel_work_sync(&svb->work);
+	if (!vb)
+		return;
+	svb = container_of(to_vb2_v4l2_buffer(vb),
+			   struct vb2_sc_buffer, mb.vb);
+
+	/* DMABUF buffers only run buf_init on first QBUF; skip uninitialized work. */
+	if (svb->work.func)
+		cancel_work_sync(&svb->work);
 	dma_fence_put(xchg(&svb->acquire_fence, NULL));
+	sc_signal_release_fence(svb, -EIO);
 }
 
 
@@ -1727,15 +1906,15 @@ static void sc_vb2_stop_streaming(struct vb2_queue *vq)
 		dev_err(ctx->sc_dev->dev, "scaler stop timeout (%d)\n", ret);
 	if (V4L2_TYPE_IS_OUTPUT(vq->type)) {
 		while ((vb = v4l2_m2m_src_buf_remove(ctx->m2m_ctx)))
-			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+			sc_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
 	} else {
 		while ((vb = v4l2_m2m_dst_buf_remove(ctx->m2m_ctx)))
-			v4l2_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
+			sc_m2m_buf_done(vb, VB2_BUF_STATE_ERROR);
 	}
 	/* Canceled fence work may own an ACTIVE buffer not on the m2m list. */
 	for (i = 0; i < vq->num_buffers; i++)
 		if (vq->bufs[i]->state == VB2_BUF_STATE_ACTIVE)
-			vb2_buffer_done(vq->bufs[i], VB2_BUF_STATE_ERROR);
+			sc_buf_done(vq->bufs[i], VB2_BUF_STATE_ERROR);
 	clear_bit(CTX_STREAMING, &ctx->flags);
 }
 
@@ -2080,6 +2259,8 @@ static int sc_open(struct file *file)
 
 	ctx->context_type = SC_CTX_V4L2_TYPE;
 	mutex_init(&ctx->fence_lock);
+	ctx->fence_context = dma_fence_context_alloc(1);
+	atomic_set(&ctx->fence_seqno, 0);
 	INIT_LIST_HEAD(&ctx->node);
 	ctx->sc_dev = sc;
 
@@ -2150,6 +2331,11 @@ static int sc_release(struct file *file)
 
 	atomic_dec(&sc->m2m.in_use);
 
+	sc_drop_vq_pending_fences(
+		v4l2_m2m_get_vq(ctx->m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE));
+	sc_drop_vq_pending_fences(
+		v4l2_m2m_get_vq(ctx->m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE));
+
 	v4l2_m2m_ctx_release(ctx->m2m_ctx);
 
 	destroy_intermediate_frame(ctx);
@@ -2219,9 +2405,9 @@ static void sc_job_finish(struct sc_dev *sc, struct sc_ctx *ctx)
 		dst_vb = v4l2_m2m_dst_buf_remove(ctx->m2m_ctx);
 
 		if (src_vb)
-			v4l2_m2m_buf_done(src_vb, VB2_BUF_STATE_ERROR);
+			sc_m2m_buf_done(src_vb, VB2_BUF_STATE_ERROR);
 		if (dst_vb)
-			v4l2_m2m_buf_done(dst_vb, VB2_BUF_STATE_ERROR);
+			sc_m2m_buf_done(dst_vb, VB2_BUF_STATE_ERROR);
 		clear_bit(CTX_ABORT, &ctx->flags);
 		wake_up(&sc->wait);
 		v4l2_m2m_job_finish(sc->m2m.m2m_dev, ctx->m2m_ctx);
@@ -2695,10 +2881,10 @@ static irqreturn_t sc_irq_handler(int irq, void *priv)
 				ktime_to_ns(ktime_sub(ktime_get(), svb->ktime));
 		}
 
-		v4l2_m2m_buf_done(src_vb,
+		sc_m2m_buf_done(src_vb,
 			SCALER_INT_OK(irq_status) ?
 				VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
-		v4l2_m2m_buf_done(dst_vb,
+		sc_m2m_buf_done(dst_vb,
 			SCALER_INT_OK(irq_status) ?
 				VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR);
 

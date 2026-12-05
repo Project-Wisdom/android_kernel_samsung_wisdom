@@ -1,6 +1,6 @@
 config VIDEO_EXYNOS_SCALER
 	bool "EXYNOS Scaler Driver"
-	depends on VIDEO_EXYNOS && OF && CAMERA_M20
+	depends on VIDEO_EXYNOS && OF && (CAMERA_M20 || VIDEO_EXYNOS_FIMC_IS2)
 	select V4L2_MEM2MEM_DEV
 	select VIDEOBUF2_DMA_CONTIG
 	default n

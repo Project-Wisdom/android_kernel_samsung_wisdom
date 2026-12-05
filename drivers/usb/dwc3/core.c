@@ -135,6 +135,8 @@ void dwc3_set_prtcap(struct dwc3 *dwc, u32 mode)
 	dwc->current_dr_role = mode;
 }
 
+static void dwc3_exynos_core_config(struct dwc3 *dwc);
+
 static void __dwc3_set_mode(struct work_struct *work)
 {
 	struct dwc3 *dwc = work_to_dwc(work);
@@ -203,6 +205,9 @@ static void __dwc3_set_mode(struct work_struct *work)
 		reg = dwc3_readl(dwc->regs, DWC3_GCTL);
 		reg &= ~DWC3_GCTL_CORESOFTRESET;
 		dwc3_writel(dwc->regs, DWC3_GCTL, reg);
+
+		if (dwc->exynos_core_config)
+			dwc3_exynos_core_config(dwc);
 	}
 
 	spin_lock_irqsave(&dwc->lock, flags);

@@ -324,8 +324,8 @@ mac_default:
 
 static void write_wifi_version_info_file(struct slsi_dev *sdev)
 {
-#ifdef CONFIG_SCSC_WLBTD
-#if defined(SCSC_SEP_VERSION) && (SCSC_SEP_VERSION >= 9)
+#if defined(CONFIG_SCSC_WLBTD) && defined(SCSC_SEP_VERSION)
+#if (SCSC_SEP_VERSION >= 9)
 	char *filepath = "/data/vendor/conn/.wifiver.info";
 #else
 	char *filepath = "/data/misc/conn/.wifiver.info";
@@ -379,8 +379,6 @@ static void write_wifi_version_info_file(struct slsi_dev *sdev)
 #endif
 
 	SLSI_INFO(sdev, "Succeed to write firmware/host information to .wifiver.info\n");
-#else
-	SLSI_UNUSED_PARAMETER(file_path);
 #endif
 }
 

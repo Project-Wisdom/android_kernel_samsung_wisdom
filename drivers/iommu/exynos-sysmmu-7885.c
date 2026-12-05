@@ -1159,10 +1159,10 @@ static void exynos_iommu_get_resv_regions(struct device *dev, struct list_head *
 	if (!IS_ENABLED(CONFIG_EXYNOS_IOVMM))
 		return;
 	/*
-	 * Keep DMA-API IOVAs below 256 MiB. The legacy bitmap and boot identity
-	 * mappings own the high window; reserve its final 64 KiB guard as well.
+	 * Reserve only the high handover window for legacy identity splash maps so
+	 * DMA-API dma-buf mappings can use the full 3.5 GiB low IOVA aperture.
 	 */
-	region = iommu_alloc_resv_region(0x10000000, 0xf0000000, 0,
+	region = iommu_alloc_resv_region(0xe0000000, 0x20000000, 0,
 					IOMMU_RESV_RESERVED);
 	if (!region) {
 		/* Without a reservation only generic DMA is safe, never legacy maps. */

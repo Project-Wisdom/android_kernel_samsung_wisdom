@@ -428,7 +428,7 @@ int decon_create_fence(struct decon_device *decon,
 		regs->pt_value = pt->value;
 	}
 
-	fd = get_unused_fd_flags(0);
+	fd = decon_get_valid_fd();
 
 	if (fd < 0) {
 		decon_err("%s: failed to get unused fd\n", __func__);

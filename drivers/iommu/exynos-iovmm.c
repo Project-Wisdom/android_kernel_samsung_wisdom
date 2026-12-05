@@ -18,9 +18,9 @@
 
 #include "exynos-sysmmu-7885.h"
 
-/* Legacy exynos7885.dtsi:1228-1236 display dma-window, exclusive end. */
-#define DISPLAY_IOVA_START 0x10000000U
-#define DISPLAY_IOVA_SIZE  0xefff0000U
+/* High handover window; low 3.5 GiB stays free for DMA-API IOVAs. */
+#define DISPLAY_IOVA_START 0xe0000000U
+#define DISPLAY_IOVA_SIZE  0x1fff0000U
 
 static struct exynos_iovmm *exynos_iovmm_get(struct device *dev)
 {
@@ -46,7 +46,17 @@ static struct exynos_iovmm *exynos_iovmm_get(struct device *dev)
 		vmm = ERR_PTR(-EINVAL);
 		goto out;
 	}
-	if (window[0] < DISPLAY_IOVA_START || !window[1] ||
+	if (window[0] < DISPLAY_IOVA_START) {
+		u64 end = (u64)window[0] + window[1];
+
+		if (end <= DISPLAY_IOVA_START) {
+			vmm = ERR_PTR(-EINVAL);
+			goto out;
+		}
+		window[0] = DISPLAY_IOVA_START;
+		window[1] = min_t(u64, end - DISPLAY_IOVA_START, DISPLAY_IOVA_SIZE);
+	}
+	if (!window[1] ||
 	    !IS_ALIGNED(window[0] | window[1], PAGE_SIZE) ||
 	    (u64)window[0] + window[1] > (1ULL << 32)) {
 		vmm = ERR_PTR(-EINVAL);

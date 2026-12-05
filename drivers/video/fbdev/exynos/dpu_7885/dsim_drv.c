@@ -26,8 +26,10 @@
 #include <linux/of_gpio.h>
 #include <linux/device.h>
 #include <linux/module.h>
+#include <linux/ratelimit.h>
 #include <video/mipi_display.h>
 #include <dt-bindings/clock/exynos7885.h>
+#include <soc/samsung/acpm_dvfs.h>
 
 #include "decon.h"
 #include "dsim.h"
@@ -558,7 +560,9 @@ static void dsim_underrun_info(struct dsim_device *dsim)
 	if (decon == NULL)
 		return;
 
-	/* 4.4 read MIF/INT/DISP rates from cal-if (ACPM DVFS); not ported, report 0 */
+	mif = exynos_acpm_get_rate(ACPM_DVFS_IDX(ACPM_DVFS_MIF));
+	iint = exynos_acpm_get_rate(ACPM_DVFS_IDX(ACPM_DVFS_INT));
+	disp = exynos_acpm_get_rate(ACPM_DVFS_IDX(ACPM_DVFS_DISP));
 	dsim_info("\tMIF(%lu), INT(%lu), DISP(%lu)\n", mif, iint, disp);
 
 	if (decon) {
@@ -578,6 +582,7 @@ static void dsim_underrun_info(struct dsim_device *dsim)
 
 static irqreturn_t dsim_irq_handler(int irq, void *dev_id)
 {
+	static DEFINE_RATELIMIT_STATE(dsim_underrun_dump_rs, 30 * HZ, 1);
 	unsigned int int_src;
 	struct dsim_device *dsim = dev_id;
 	struct decon_device *decon = get_decon_drvdata(0);
@@ -632,14 +637,17 @@ static irqreturn_t dsim_irq_handler(int irq, void *dev_id)
 			if (decon && dsim->continuous_underrun_max &&
 				(dsim->continuous_underrun_cnt >= dsim->continuous_underrun_max)) {
 				/* 4.4 debug builds BUG() here; a daily phone must not reboot. */
-				if (printk_ratelimit())
+				if (printk_ratelimit()) {
 					decon_dump(decon);
+					__dsim_dump(dsim);
+				}
 				dev_warn_ratelimited(dsim->dev,
 					"%d continuous underruns\n",
 					dsim->continuous_underrun_cnt);
 				dsim->continuous_underrun_cnt = 0;
+			} else if (__ratelimit(&dsim_underrun_dump_rs)) {
+				__dsim_dump(dsim);
 			}
-			__dsim_dump(dsim);
 		}
 	}
 	if (int_src & DSIM_INTSRC_VT_STATUS) {
@@ -1468,13 +1476,13 @@ static int dsim_init_resources(struct dsim_device *dsim, struct platform_device 
 
 	dsim->res.irq = res->start;
 	dsim_info("dsim irq (%d)\n", (u32)dsim->res.irq);
+	irq_set_status_flags(dsim->res.irq, IRQ_NOAUTOEN);
 	ret = devm_request_irq(dsim->dev, res->start,
 			dsim_irq_handler, 0, pdev->name, dsim);
 	if (ret) {
 		dsim_err("failed to install DSIM irq\n");
 		return -EINVAL;
 	}
-	disable_irq(dsim->res.irq);
 
 	dsim->res.ss_regs = dpu_get_sysreg_addr();
 	if (IS_ERR_OR_NULL(dsim->res.ss_regs)) {
@@ -1517,12 +1525,13 @@ static int dsim_probe(struct platform_device *pdev)
 	init_completion(&dsim->ph_wr_comp);
 	init_completion(&dsim->rd_comp);
 
+	dsim_drvdata[dsim->id] = dsim;
+
 	M20_MARK();
 	ret = dsim_init_resources(dsim, pdev);
 	if (ret)
-		return ret;
+		goto err_drvdata;
 
-	dsim_drvdata[dsim->id] = dsim;
 	M20_MARK();
 	dsim_init_subdev(dsim);
 	platform_set_drvdata(pdev, dsim);

@@ -16,10 +16,14 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/reboot.h>
 #include <linux/sched/clock.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
+#include <linux/syscore_ops.h>
 #include <linux/thermal.h>
+#include <dt-bindings/clock/exynos7885.h>
+#include <trace/events/power.h>
 #include <soc/samsung/acpm_dvfs.h>
 #include <soc/samsung/acpm_ipc_ctrl.h>
 
@@ -60,8 +64,14 @@ static int acpm_dvfs_send(unsigned int id, unsigned int arg, unsigned int op,
 	 * after a sequence-matched firmware ACK. The low command word is
 	 * not a documented operation-status field (do not invent one).
 	 */
-	if (!ret && op == ACPM_DVFS_FREQ_REQ && id < ARRAY_SIZE(acpm_ack_rate))
+	if (!ret && op == ACPM_DVFS_FREQ_REQ && id < ARRAY_SIZE(acpm_ack_rate)) {
 		WRITE_ONCE(acpm_ack_rate[id], arg);
+		/* Report acknowledged requests, not hardware readback. */
+		if (id == ACPM_DVFS_IDX(ACPM_DVFS_MIF))
+			trace_clock_set_rate("acpm_mif", arg * 1000U, raw_smp_processor_id());
+		else if (id == ACPM_DVFS_IDX(ACPM_DVFS_INT))
+			trace_clock_set_rate("acpm_int", arg * 1000U, raw_smp_processor_id());
+	}
 	mutex_unlock(&acpm_dvfs_lock);
 	if (ret)
 		pr_err("acpm_dvfs: [%u] op %u latency = %llu ret = %d\n",
@@ -98,29 +108,19 @@ EXPORT_SYMBOL_GPL(exynos_acpm_get_rate);
  */
 static unsigned long acpm_votes[10][ACPM_VOTER_MAX];
 static bool acpm_votes_frozen;
+static unsigned long acpm_pending_votes;
 static DEFINE_MUTEX(acpm_vote_lock);
 
-int exynos_acpm_vote(unsigned int id, unsigned int voter, unsigned long khz)
+static int acpm_apply_votes_locked(unsigned int id)
 {
 	unsigned int rates[ACPM_MAX_LEVELS];
 	unsigned long want = 0, best = 0;
 	int n, i, ret = 0;
 
-	if (id >= ARRAY_SIZE(acpm_votes) || voter >= ACPM_VOTER_MAX)
-		return -EINVAL;
 	n = exynos_acpm_get_rate_table(id, rates, ARRAY_SIZE(rates));
 	if (n <= 0)
 		return n ? n : -ENODATA;
 
-	mutex_lock(&acpm_vote_lock);
-	acpm_votes[id][voter] = khz;
-	/* Domains are parked for SoC sleep between suspend_late and
-	 * resume_early; a late vote must not raise MIF/INT/DISP again
-	 * (v196: MIF above the 4.4 suspend_freq broke long sleep). */
-	if (acpm_votes_frozen) {
-		mutex_unlock(&acpm_vote_lock);
-		return 0;
-	}
 	for (i = 0; i < ACPM_VOTER_MAX; i++)
 		want = max(want, acpm_votes[id][i]);
 	if (!want) {
@@ -130,21 +130,58 @@ int exynos_acpm_vote(unsigned int id, unsigned int voter, unsigned long khz)
 		for (i = 0; i < n; i++)
 			if (rates[i] >= want && (!best || rates[i] < best))
 				best = rates[i];
-		for (i = 0; !best && i < n; i++)
-			best = max_t(unsigned long, best, rates[i]);
+		/* Nothing reaches the floor: run at the top level. */
 		if (!best)
 			for (i = 0; i < n; i++)
 				best = max_t(unsigned long, best, rates[i]);
 	}
 	if (!ret && exynos_acpm_get_rate(id) != best) {
-		pr_debug("acpm dvfs: domain %u vote %u:%lu -> %lu kHz\n",
-			 id, voter, khz, best);
+		pr_debug("acpm dvfs: domain %u floor %lu -> %lu kHz\n",
+			 id, want, best);
 		ret = exynos_acpm_set_rate(id, best);
 	}
+	return ret;
+}
+
+int exynos_acpm_vote(unsigned int id, unsigned int voter, unsigned long khz)
+{
+	int ret = 0;
+
+	if (id >= ARRAY_SIZE(acpm_votes) || voter >= ACPM_VOTER_MAX)
+		return -EINVAL;
+
+	mutex_lock(&acpm_vote_lock);
+	if (acpm_votes[id][voter] == khz && !acpm_votes_frozen &&
+	    exynos_acpm_get_rate(id)) {
+		mutex_unlock(&acpm_vote_lock);
+		return 0;
+	}
+	acpm_votes[id][voter] = khz;
+	/* Keep MIF/INT/DISP parked while the SoC is going to sleep. */
+	if (acpm_votes_frozen)
+		__set_bit(id, &acpm_pending_votes);
+	else
+		ret = acpm_apply_votes_locked(id);
 	mutex_unlock(&acpm_vote_lock);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(exynos_acpm_vote);
+
+static void acpm_unfreeze_votes(struct device *dev)
+{
+	unsigned int id;
+	int ret;
+
+	mutex_lock(&acpm_vote_lock);
+	acpm_votes_frozen = false;
+	for_each_set_bit(id, &acpm_pending_votes, ARRAY_SIZE(acpm_votes)) {
+		ret = acpm_apply_votes_locked(id);
+		if (ret)
+			dev_warn(dev, "domain %u: deferred vote failed: %d\n", id, ret);
+	}
+	acpm_pending_votes = 0;
+	mutex_unlock(&acpm_vote_lock);
+}
 
 int exynos_acpm_set_min_rate(unsigned int id, unsigned long khz)
 {
@@ -353,6 +390,51 @@ static int acpm_fvp_running(bool running)
 	return ret;
 }
 
+static void acpm_dvfs_syscore_shutdown(void)
+{
+	static const unsigned int domains[] = { 0, 1, 7, 2, 3, 4 };
+	unsigned int i, id;
+	unsigned long cur, boot;
+	int ret;
+
+	if (!acpm_dvfs_ready)
+		return;
+
+	/*
+	 * 4.4 exynos-devfreq + exynos-acme pinned bus/CPU OPPs back before
+	 * reboot. Restore each domain to its firmware init/boot OPP before
+	 * exynos_acpm_reboot() parks the APM and PMU_SWRESET fires.
+	 */
+	for (i = 0; i < ARRAY_SIZE(domains); i++) {
+		id = domains[i];
+		cur = exynos_acpm_get_rate(id);
+		if (exynos_acpm_get_boot_rate(id, &boot) || !boot)
+			continue;
+		ret = (cur == boot) ? 0 : exynos_acpm_set_rate(id, boot);
+		pr_info("acpm_dvfs: reboot domain %u %lu -> %lu kHz (ret=%d)\n",
+			id, cur, boot, ret);
+	}
+}
+
+static struct syscore_ops acpm_dvfs_syscore_ops = {
+	.shutdown = acpm_dvfs_syscore_shutdown,
+};
+
+static int acpm_dvfs_reboot_notifier(struct notifier_block *nb,
+				     unsigned long event, void *cmd)
+{
+	if (event == SYS_RESTART || event == SYSTEM_POWER_OFF) {
+		mutex_lock(&acpm_vote_lock);
+		acpm_votes_frozen = true;
+		mutex_unlock(&acpm_vote_lock);
+	}
+	return NOTIFY_OK;
+}
+
+static struct notifier_block acpm_dvfs_reboot_nb = {
+	.notifier_call = acpm_dvfs_reboot_notifier,
+};
+
 static int acpm_dvfs_probe(struct platform_device *pdev)
 {
 	struct device_node *fvp;
@@ -395,8 +477,11 @@ static int acpm_dvfs_probe(struct platform_device *pdev)
 	if (ret) {
 		acpm_dvfs_ready = false;
 		dev_err(&pdev->dev, "cooling registration failed: %d\n", ret);
+		return ret;
 	}
-	return ret;
+	register_reboot_notifier(&acpm_dvfs_reboot_nb);
+	register_syscore_ops(&acpm_dvfs_syscore_ops);
+	return 0;
 }
 
 /*
@@ -430,9 +515,7 @@ static int acpm_dvfs_suspend_late(struct device *dev)
 	if (ret) {
 		/* One of MIF/INT may already be announced asleep: undo it. */
 		acpm_fvp_running(true);
-		mutex_lock(&acpm_vote_lock);
-		acpm_votes_frozen = false;
-		mutex_unlock(&acpm_vote_lock);
+		acpm_unfreeze_votes(dev);
 		return ret;
 	}
 	for (i = 0; i < ARRAY_SIZE(acpm_suspend_freqs); i++) {
@@ -461,9 +544,7 @@ static int acpm_dvfs_resume_early(struct device *dev)
 		if (acpm_suspend_saved[i])
 			exynos_acpm_set_rate(acpm_suspend_freqs[i].id,
 					     acpm_suspend_saved[i]);
-	mutex_lock(&acpm_vote_lock);
-	acpm_votes_frozen = false;
-	mutex_unlock(&acpm_vote_lock);
+	acpm_unfreeze_votes(dev);
 	return 0;
 }
 

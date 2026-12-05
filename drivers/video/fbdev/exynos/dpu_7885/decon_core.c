@@ -1064,6 +1064,8 @@ static int decon_import_buffer(struct decon_device *decon, int idx,
 fail_map:
 	dma_buf_put(buf);
 fail:
+	while (i-- > 0)
+		decon_free_dma_buf(decon, &regs->dma_buf_data[idx][i]);
 	return ret;
 
 }
@@ -1905,10 +1907,17 @@ static int decon_set_win_config(struct decon_device *decon,
 	return ret;
 
 err_prepare:
+	{
+		int w, p;
+
+		for (w = 0; w <= MAX_DECON_WIN; w++) {
+			for (p = 0; p < MAX_PLANE_CNT; p++)
+				decon_free_dma_buf(decon, &regs->dma_buf_data[w][p]);
+		}
+	}
 	if (win_data->fence >= 0) {
-		/* video mode should keep previous buffer object */
-		if (decon->lcd_info->mode == DECON_MIPI_COMMAND_MODE)
-			decon_signal_fence(decon);
+		/* Failed WIN_CONFIG is never queued; undo decon_create_fence()'s bump. */
+		decon->timeline_max--;
 		fput(fence->file);
 		put_unused_fd(win_data->fence);
 	}
@@ -3053,14 +3062,15 @@ static int decon_remove(struct platform_device *pdev)
 	struct decon_device *decon = platform_get_drvdata(pdev);
 	int i;
 
-	decon->bts.ops->bts_deinit(decon);
-
 	pm_runtime_disable(&pdev->dev);
 	decon_put_clocks(decon);
 	unregister_framebuffer(decon->win[0]->fbinfo);
 
 	if (decon->up.thread)
 		kthread_stop(decon->up.thread);
+
+	decon->bts.ops->bts_release_bw(decon);
+	decon->bts.ops->bts_deinit(decon);
 
 	for (i = 0; i < decon->dt.max_win; i++)
 		decon_release_windows(decon->win[i]);

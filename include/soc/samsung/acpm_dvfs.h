@@ -28,9 +28,12 @@
 #define ACPM_VOTER_CPUCL0	3	/* A73, CPUs 6-7 */
 #define ACPM_VOTER_G2D		4
 #define ACPM_VOTER_ABOX		5
-#define ACPM_VOTER_MAX		6
+#define ACPM_VOTER_BTS		6
+#define ACPM_VOTER_MAX		7
 
 #if IS_ENABLED(CONFIG_EXYNOS_ACPM_DVFS)
+int exynos_acpm_get_fv_table(unsigned int id, unsigned int *rates,
+			     unsigned int *volts, unsigned int max);
 int exynos_acpm_get_rate_table(unsigned int id, unsigned int *rates, unsigned int max);
 int exynos_acpm_get_boot_rate(unsigned int id, unsigned long *rate);
 unsigned int exynos_acpm_get_max_khz(const char *domain);
@@ -43,11 +46,21 @@ int exynos_acpm_set_volt_margin(unsigned int id, int volt);
 int exynos_acpm_set_cold_temp(unsigned int id, bool is_cold_temp);
 int exynos_acpm_set_flag(void);
 #else
+static inline int exynos_acpm_get_fv_table(unsigned int id, unsigned int *rates,
+					   unsigned int *volts, unsigned int max)
+{
+	return -ENODEV;
+}
 static inline int exynos_acpm_set_rate(unsigned int id, unsigned long rate)
 {
 	return -ENODEV;
 }
 static inline int exynos_acpm_set_min_rate(unsigned int id, unsigned long khz)
+{
+	return -ENODEV;
+}
+static inline int exynos_acpm_vote(unsigned int id, unsigned int voter,
+				   unsigned long khz)
 {
 	return -ENODEV;
 }

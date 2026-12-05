@@ -186,18 +186,23 @@ void dpu_bts_update_bw(struct decon_device *decon, struct decon_reg_data *regs,
 		bw.peak = 0;
 
 	if (is_after) { /* after DECON h/w configuration */
-		if (decon->bts.total_bw <= decon->bts.prev_total_bw)
-			bts_update_bw(decon->bts.type, bw);
+		bts_update_bw(decon->bts.type, bw);
 
 		if (decon->bts.max_disp_freq <= decon->bts.prev_max_disp_freq)
 			dpu_qos_update(&decon->bts.disp_qos,
 					decon->bts.max_disp_freq);
 
-		decon->bts.prev_total_bw = decon->bts.total_bw;
+		decon->bts.prev_total_bw = bw.read;
+		decon->bts.prev_peak = bw.peak;
 		decon->bts.prev_max_disp_freq = decon->bts.max_disp_freq;
 	} else {
-		if (decon->bts.total_bw > decon->bts.prev_total_bw)
+		/* Read and peak bandwidth can move in opposite directions. */
+		if (bw.read > decon->bts.prev_total_bw ||
+		    bw.peak > decon->bts.prev_peak) {
+			bw.read = max(bw.read, decon->bts.prev_total_bw);
+			bw.peak = max(bw.peak, decon->bts.prev_peak);
 			bts_update_bw(decon->bts.type, bw);
+		}
 
 		if (decon->bts.max_disp_freq > decon->bts.prev_max_disp_freq)
 			dpu_qos_update(&decon->bts.disp_qos,
@@ -263,6 +268,7 @@ void dpu_bts_release_bw(struct decon_device *decon)
 
 	bts_update_bw(decon->bts.type, bw);
 	decon->bts.prev_total_bw = 0;
+	decon->bts.prev_peak = 0;
 	dpu_qos_update(&decon->bts.disp_qos, 0);
 	decon->bts.prev_max_disp_freq = 0;
 

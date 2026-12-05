@@ -14,8 +14,10 @@
 #include <linux/cpu.h>
 #include <linux/cpu_cooling.h>
 #include <linux/cpufreq.h>
+#include <linux/energy_model.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/math64.h>
 #include <linux/of.h>
 #include <linux/slab.h>
 #include <linux/pm_qos.h>
@@ -52,8 +54,12 @@ struct m20_cluster {
 	unsigned int min_khz, max_khz;
 	unsigned int board_max_khz;
 	unsigned int table_min_khz;
+	unsigned int power_coeff; /* uW / (MHz * V^2), for EAS Energy Model */
 	const char *ect_name;
 	struct cpufreq_frequency_table *table;
+	unsigned int *volts;
+	unsigned int *em_power;
+	unsigned int nr_opps;
 	/* 4.4 interactive-governor compatibility (powerhint.json, init rc). */
 	struct kobject boost_kobj;
 	struct freq_qos_request boost_req;
@@ -64,20 +70,25 @@ struct m20_cluster {
 
 static struct m20_cluster m20_clusters[] = {
 	{ .dom = 3, .first_cpu = 0, .last_cpu = 5,
-	  .min_khz = 449000, .max_khz = 1586000, .ect_name = "dvfs_cpucl1",
-	  .voter = ACPM_VOTER_CPUCL1, .mif = m20_mif_cl1,
-	  .mif_len = ARRAY_SIZE(m20_mif_cl1) },
+	  .min_khz = 449000, .max_khz = 1586000, .power_coeff = 100,
+	  .ect_name = "dvfs_cpucl1", .voter = ACPM_VOTER_CPUCL1,
+	  .mif = m20_mif_cl1, .mif_len = ARRAY_SIZE(m20_mif_cl1) },
 	{ .dom = 2, .first_cpu = 6, .last_cpu = 7,
-	  .min_khz = 936000, .max_khz = 1768000, .ect_name = "dvfs_cpucl0",
-	  .voter = ACPM_VOTER_CPUCL0, .mif = m20_mif_cl0,
-	  .mif_len = ARRAY_SIZE(m20_mif_cl0) },
+	  .min_khz = 936000, .max_khz = 1768000, .power_coeff = 500,
+	  .ect_name = "dvfs_cpucl0", .voter = ACPM_VOTER_CPUCL0,
+	  .mif = m20_mif_cl0, .mif_len = ARRAY_SIZE(m20_mif_cl0) },
 };
 
-static int m20_rate_cmp(const void *a, const void *b)
-{
-	unsigned int x = *(const unsigned int *)a, y = *(const unsigned int *)b;
+struct m20_fv {
+	unsigned int rate;
+	unsigned int volt;
+};
 
-	return x < y ? -1 : x > y;
+static int m20_fv_cmp(const void *a, const void *b)
+{
+	const struct m20_fv *x = a, *y = b;
+
+	return x->rate < y->rate ? -1 : x->rate > y->rate;
 }
 
 static struct m20_cluster *m20_cluster_of(unsigned int cpu)
@@ -93,7 +104,8 @@ static struct m20_cluster *m20_cluster_of(unsigned int cpu)
 
 static int m20_build_table(struct m20_cluster *cl)
 {
-	unsigned int rates[M20_MAX_LEVELS];
+	unsigned int rates[M20_MAX_LEVELS], volts[M20_MAX_LEVELS];
+	struct m20_fv fv[M20_MAX_LEVELS];
 	unsigned int minimum = cl->table_min_khz ?: cl->min_khz;
 	int levels, i, n = 0;
 
@@ -104,24 +116,40 @@ static int m20_build_table(struct m20_cluster *cl)
 		cl->max_khz = i;
 	if (cl->board_max_khz)
 		cl->max_khz = min(cl->max_khz, cl->board_max_khz);
-	levels = exynos_acpm_get_rate_table(cl->dom, rates, ARRAY_SIZE(rates));
+	levels = exynos_acpm_get_fv_table(cl->dom, rates, volts,
+					  ARRAY_SIZE(rates));
 	if (levels <= 0)
 		return levels ? levels : -ENODATA;
-	sort(rates, levels, sizeof(rates[0]), m20_rate_cmp, NULL);
+	for (i = 0; i < levels; i++) {
+		fv[i].rate = rates[i];
+		fv[i].volt = volts[i];
+	}
+	sort(fv, levels, sizeof(fv[0]), m20_fv_cmp, NULL);
 
 	cl->table = kcalloc(levels + 1, sizeof(*cl->table), GFP_KERNEL);
 	if (!cl->table)
 		return -ENOMEM;
+	cl->volts = kcalloc(levels, sizeof(*cl->volts), GFP_KERNEL);
+	if (!cl->volts) {
+		kfree(cl->table);
+		cl->table = NULL;
+		return -ENOMEM;
+	}
 	for (i = 0; i < levels; i++) {
-		if (rates[i] < minimum || rates[i] > cl->max_khz)
+		if (fv[i].rate < minimum || fv[i].rate > cl->max_khz)
 			continue;
-		if (n && cl->table[n - 1].frequency == rates[i])
+		if (n && cl->table[n - 1].frequency == fv[i].rate)
 			continue;
 		cl->table[n].driver_data = n;
-		cl->table[n++].frequency = rates[i];
+		cl->table[n].frequency = fv[i].rate;
+		cl->volts[n] = fv[i].volt;
+		n++;
 	}
 	cl->table[n].frequency = CPUFREQ_TABLE_END;
+	cl->nr_opps = n;
 	if (!n) {
+		kfree(cl->volts);
+		cl->volts = NULL;
 		kfree(cl->table);
 		cl->table = NULL;
 		return -EINVAL;
@@ -131,6 +159,98 @@ static int m20_build_table(struct m20_cluster *cl)
 		cl->table[0].frequency, cl->table[n - 1].frequency);
 	return 0;
 }
+
+#ifdef CONFIG_ENERGY_MODEL
+static int m20_em_active_power(unsigned long *power, unsigned long *freq,
+			       struct device *dev)
+{
+	struct m20_cluster *cl = m20_cluster_of(dev->id);
+	unsigned int i;
+
+	if (!cl || !cl->table || !cl->em_power || !cl->nr_opps)
+		return -EINVAL;
+
+	for (i = 0; i < cl->nr_opps; i++) {
+		if (cl->table[i].frequency >= *freq) {
+			*freq = cl->table[i].frequency;
+			*power = cl->em_power[i];
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
+static void m20_register_em(struct cpufreq_policy *policy,
+			    struct m20_cluster *cl)
+{
+	struct em_data_callback em_cb = EM_DATA_CB(m20_em_active_power);
+	struct device *cpu_dev;
+	unsigned int i;
+	int ret;
+
+	if (!cl->nr_opps || !cl->volts || !cl->power_coeff)
+		return;
+	if (em_cpu_get(policy->cpu))
+		return;
+	cpu_dev = get_cpu_device(policy->cpu);
+	if (!cpu_dev)
+		return;
+
+	if (!cl->em_power) {
+		cl->em_power = kcalloc(cl->nr_opps, sizeof(*cl->em_power),
+				       GFP_KERNEL);
+		if (!cl->em_power)
+			return;
+		for (i = 0; i < cl->nr_opps; i++) {
+			u64 mv, tmp, mw;
+
+			if (!cl->volts[i]) {
+				pr_warn("m20-cpufreq: domain %u OPP %u kHz has zero voltage, skip EM\n",
+					cl->dom, cl->table[i].frequency);
+				kfree(cl->em_power);
+				cl->em_power = NULL;
+				return;
+			}
+			/* P(mW) = C [uW/(MHz*V^2)] * V(mV)^2 * f(kHz) / 10^12 */
+			mv = cl->volts[i] / 1000;
+			tmp = (u64)cl->power_coeff * mv * mv;
+			tmp *= cl->table[i].frequency;
+			mw = div64_u64(tmp + 500000000000ULL,
+				       1000000000000ULL);
+			if (mw < 1)
+				mw = 1;
+			if (i > 0) {
+				u64 prev_p = cl->em_power[i - 1];
+				u64 prev_f = cl->table[i - 1].frequency;
+				u64 cur_f = cl->table[i].frequency;
+				u64 min_mw = max_t(u64, prev_p + 1,
+						   div64_u64(prev_p * cur_f +
+							     prev_f - 1,
+							     prev_f));
+				if (mw < min_mw)
+					mw = min_mw;
+			}
+			cl->em_power[i] = clamp_t(unsigned int, mw, 1,
+						  EM_MAX_POWER);
+		}
+	}
+
+	ret = em_dev_register_perf_domain(cpu_dev, cl->nr_opps, &em_cb,
+					  policy->cpus, true);
+	if (ret && ret != -EEXIST)
+		pr_warn("m20-cpufreq: domain %u EM register failed: %d\n",
+			cl->dom, ret);
+	else if (!ret)
+		pr_info("m20-cpufreq: domain %u cpus %u-%u: EM registered (%u states, %u..%u mW)\n",
+			cl->dom, cl->first_cpu, cl->last_cpu, cl->nr_opps,
+			cl->em_power[0], cl->em_power[cl->nr_opps - 1]);
+}
+#else
+static inline void m20_register_em(struct cpufreq_policy *policy,
+				   struct m20_cluster *cl)
+{
+}
+#endif
 
 static unsigned int m20_suspend_khz(struct m20_cluster *cl)
 {
@@ -334,6 +454,13 @@ static int m20_cpufreq_init(struct cpufreq_policy *policy)
 	policy->suspend_freq = m20_suspend_khz(cl);
 	pr_warn("m20-cpufreq: domain %u suspend freq %u kHz\n", cl->dom,
 		policy->suspend_freq);
+	/*
+	 * Register the Energy Model before cpufreq_online() emits
+	 * CPUFREQ_CREATE_POLICY so topology_normalize_cpu_scale() and the
+	 * subsequent rebuild_sched_domains() pick up both perf domains and
+	 * activate EAS.
+	 */
+	m20_register_em(policy, cl);
 	return 0;
 }
 
@@ -343,6 +470,10 @@ static int m20_cpufreq_target_index(struct cpufreq_policy *policy,
 	struct m20_cluster *cl = policy->driver_data;
 	unsigned int khz = cl->table[index].frequency, mif = 0, i;
 	int ret;
+
+	/* Hold current/boot OPPs once shutdown or restart begins. */
+	if (system_state > SYSTEM_RUNNING)
+		return 0;
 
 	ret = exynos_acpm_set_rate(cl->dom, khz);
 	if (ret)

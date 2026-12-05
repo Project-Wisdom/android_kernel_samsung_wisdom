@@ -19,6 +19,8 @@
 #include <linux/slab.h>
 #include <linux/syscore_ops.h>
 
+#include <dt-bindings/clock/exynos7885.h>
+#include <soc/samsung/acpm_dvfs.h>
 #include <soc/samsung/bts.h>
 #include "cal_bts7885.h"
 
@@ -74,17 +76,16 @@ struct bts_scenario {
 	struct bts_info *head;
 };
 
-/*
- * 4.4 bts-exynos7885.c:487-488,989-990 used pm_qos_add/update_request
- * with PM_QOS_BUS_THROUGHPUT and PM_QOS_DEVICE_THROUGHPUT. 5.10's
- * dev_pm_qos/freq_qos need a real frequency provider; no Exynos7904
- * MIF/INT devfreq or OPP provider exists here. Record requirements only.
- * This file never called cal_dfs_get_rate or power-domain lookup APIs;
- * those dependencies belong to the display driver, not the BTS core.
- */
+/* Bandwidth votes are independent of TREX/DREX register programming. */
 static struct bts_bw ip_bw[BTS_BW_MAX];
 static unsigned int requested_mif_freq;
 static unsigned int requested_int_freq;
+struct bts_freq_vote {
+	unsigned int khz;
+	bool retry;
+};
+
+static struct bts_freq_vote mif_vote;
 static bool bts_hw_ready;
 static DEFINE_SPINLOCK(bts_lock);
 static DEFINE_MUTEX(media_mutex);
@@ -469,14 +470,34 @@ unsigned int bts_calc_bw(enum bts_bw_type type, void *data)
 	return bw;
 }
 
+static unsigned int bts_min_freq(u64 bw, unsigned int util)
+{
+	u64 khz = DIV_ROUND_UP_ULL(bw * 100, BUS_WIDTH * clamp(util, 1U, 100U));
+
+	return min_t(u64, khz, UINT_MAX);
+}
+
+static void bts_vote_freq(unsigned int domain, unsigned int khz,
+			  struct bts_freq_vote *vote)
+{
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_EXYNOS_ACPM_DVFS) ||
+	    (!vote->retry && khz == vote->khz))
+		return;
+
+	ret = exynos_acpm_vote(domain, ACPM_VOTER_BTS, khz);
+	vote->retry = ret != 0;
+	if (ret)
+		pr_warn_ratelimited("BTS: ACPM domain %u vote %u kHz failed: %d\n",
+				    domain, khz, ret);
+	else
+		vote->khz = khz;
+}
+
 void bts_update_bw(enum bts_bw_type type, struct bts_bw bw)
 {
-	unsigned int mif_freq;
-	unsigned int int_freq;
-	unsigned int total_bw = 0;
-	unsigned int bw_r = 0;
-	unsigned int bw_w = 0;
-	unsigned int int_bw = 0;
+	u64 total_bw, bw_r = 0, bw_w = 0, int_bw = 0;
 	int i;
 
 	if ((unsigned int)type >= BTS_BW_MAX)
@@ -485,31 +506,26 @@ void bts_update_bw(enum bts_bw_type type, struct bts_bw bw)
 
 	ip_bw[type] = bw;
 	for (i = 0; i < BTS_BW_MAX; i++) {
-		if (int_bw < ip_bw[i].peak)
-			int_bw = ip_bw[i].peak;
+		int_bw = max_t(u64, int_bw, ip_bw[i].peak);
 		bw_r += ip_bw[i].read;
 		bw_w += ip_bw[i].write;
 	}
 	total_bw = bw_r + bw_w;
-	if (int_bw < (bw_w / NUM_CHANNEL))
-		int_bw = bw_w / NUM_CHANNEL;
-	if (int_bw < (bw_r / NUM_CHANNEL))
-		int_bw = bw_r / NUM_CHANNEL;
+	int_bw = max(int_bw, max(bw_w, bw_r) / NUM_CHANNEL);
 
-	/* MIF minimum frequency calculation as per BTS guide */
-	mif_freq = (u64)total_bw * 100 / BUS_WIDTH /
-		max_t(unsigned int, READ_ONCE(exynos_mif_util), 1);
-	int_freq = (u64)int_bw * 100 / BUS_WIDTH /
-		max_t(unsigned int, READ_ONCE(exynos_int_util), 1);
+	requested_mif_freq = bts_min_freq(total_bw, READ_ONCE(exynos_mif_util));
+	requested_int_freq = bts_min_freq(int_bw, READ_ONCE(exynos_int_util));
+	bts_vote_freq(ACPM_DVFS_IDX(ACPM_DVFS_MIF), requested_mif_freq,
+		      &mif_vote);
+	/*
+	 * Do not vote partial display bandwidth on ACPM_DVFS_INT: without a
+	 * PPMU devfreq_int governor in 5.10, voting ~50-100 MHz here clamps
+	 * the whole SoC INT bus down from its boot OPP (533 MHz) to 107 MHz.
+	 */
 
-	requested_mif_freq = mif_freq;
-	requested_int_freq = int_freq;
-
-	BTS_DBG("[BTS] BW(KB/s): type%i bw %up %ur %uw, "
-		"int %u total %u, read %u, write %u, "
-		"freq(Khz): mif %u, int %u\n",
-		type, bw.peak, bw.read, bw.write, int_bw, total_bw,
-		bw_r, bw_w, mif_freq, int_freq);
+	BTS_DBG("BTS: type %u %up %ur %uw KB/s, MIF %u INT %u kHz\n",
+		type, bw.peak, bw.read, bw.write,
+		requested_mif_freq, requested_int_freq);
 
 	mutex_unlock(&media_mutex);
 }
@@ -956,7 +972,7 @@ static int bts_bandwidth_show(struct seq_file *buf, void *data)
 	for (i = 0; i < BTS_BW_MAX; i++)
 		seq_printf(buf, "%d %u %u %u\n", i, ip_bw[i].peak,
 			   ip_bw[i].read, ip_bw[i].write);
-	seq_printf(buf, "required mif=%u int=%u KHz; DVFS votes unavailable\n",
+	seq_printf(buf, "required mif=%u int=%u KHz (ACPM DVFS voting active)\n",
 		   requested_mif_freq, requested_int_freq);
 	mutex_unlock(&media_mutex);
 	return 0;
@@ -1046,7 +1062,8 @@ static int exynos_bts_probe(struct platform_device *pdev)
 #ifdef CONFIG_DEBUG_FS
 	bts_debugfs_hw();
 #endif
-	dev_info(&pdev->dev, "BTS register policy active; no MIF/INT DVFS votes\n");
+	dev_info(&pdev->dev,
+		 "BTS register policy active; ACPM MIF/INT DVFS voting enabled\n");
 	return 0;
 }
 

@@ -1741,6 +1741,7 @@ int dsim_reg_start(u32 id)
 	ret = dsim_reg_set_hs_clock(id, 1);
 	if (ret)
 		return ret;
+	dsim_reg_clear_int_all(id);
 	dsim_reg_set_int(id, 1);
 	return 0;
 }

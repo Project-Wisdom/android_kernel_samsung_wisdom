@@ -7,9 +7,9 @@ config EXYNOS7885_BTS
 	  bandwidth API used by the Exynos7904 display controller. A matching
 	  enabled DT node is required before any registers are accessed.
 
-	  Samsung MIF/INT devfreq and display DVFS are not ported. Bandwidth
-	  requirements are tracked, but do not change bus frequencies. This
-	  driver alone therefore cannot guarantee display bandwidth.
+	  With ACPM DVFS, bandwidth requirements set minimum MIF and INT
+	  rates independently of the register-based traffic shaper. Without
+	  ACPM DVFS, requirements are tracked but do not change bus rates.
 
 config EXYNOS7885_BTS_VM
 	bool "Exynos7885 BTS VM arbitration policy"

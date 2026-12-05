@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/clk-provider.h>
 #include <linux/clk.h>
+#include <linux/irq.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/exynos_iovmm.h>
@@ -1071,13 +1072,13 @@ static int dpp_init_resources(struct dpp_device *dpp, struct platform_device *pd
 	dpp_info("irq no = %lld\n", res->start);
 
 	dpp->res.dma_irq = res->start;
+	irq_set_status_flags(dpp->res.dma_irq, IRQ_NOAUTOEN);
 	ret = devm_request_irq(dpp->dev, res->start, dma_irq_handler, 0,
 			pdev->name, dpp);
 	if (ret) {
 		dpp_err("failed to install DPU DMA irq\n");
 		return -EINVAL;
 	}
-	disable_irq(dpp->res.dma_irq);
 
 	if (dpp->id != ODMA_WB && dpp->id == IDMA_VG0) {
 		res = platform_get_resource(pdev, IORESOURCE_IRQ, 1);
@@ -1088,13 +1089,13 @@ static int dpp_init_resources(struct dpp_device *dpp, struct platform_device *pd
 		dpp_info("dpp irq no = %lld\n", res->start);
 
 		dpp->res.irq = res->start;
+		irq_set_status_flags(dpp->res.irq, IRQ_NOAUTOEN);
 		ret = devm_request_irq(dpp->dev, res->start, dpp_irq_handler, 0,
 				pdev->name, dpp);
 		if (ret) {
 			dpp_err("failed to install DPP irq\n");
 			return -EINVAL;
 		}
-		disable_irq(dpp->res.irq);
 	}
 
 	return 0;

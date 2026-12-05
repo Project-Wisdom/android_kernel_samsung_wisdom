@@ -26,9 +26,11 @@
 #include <linux/mfd/syscon.h>
 #include <linux/regmap.h>
 #include <linux/pm.h>
+#include <linux/reboot.h>
 #include <linux/input.h>
 #include <linux/power_supply.h>
 #include <linux/arm-smccc.h>
+#include <asm/cacheflush.h>
 #include <soc/samsung/acpm_dvfs.h>
 #include <soc/samsung/ect_parser.h>
 
@@ -47,7 +49,8 @@ static void __iomem *acpm_fvmap_base;
  * pairs of u32 kHz/uV values. Read the firmware table without modifying
  * voltages or importing the old CAL clock-register programming stack.
  */
-int exynos_acpm_get_rate_table(unsigned int id, unsigned int *rates, unsigned int max)
+int exynos_acpm_get_fv_table(unsigned int id, unsigned int *rates,
+			     unsigned int *volts, unsigned int max)
 {
 	void __iomem *base = READ_ONCE(acpm_fvmap_base);
 	unsigned int i, count, offset, rate, volt;
@@ -69,8 +72,16 @@ int exynos_acpm_get_rate_table(unsigned int id, unsigned int *rates, unsigned in
 		    (volt && volt < 300000))
 			return -ERANGE;
 		rates[i] = rate;
+		if (volts)
+			volts[i] = volt;
 	}
 	return count;
+}
+EXPORT_SYMBOL_GPL(exynos_acpm_get_fv_table);
+
+int exynos_acpm_get_rate_table(unsigned int id, unsigned int *rates, unsigned int max)
+{
+	return exynos_acpm_get_fv_table(id, rates, NULL, max);
 }
 EXPORT_SYMBOL_GPL(exynos_acpm_get_rate_table);
 
@@ -504,15 +515,82 @@ static int acpm_send_data(struct device_node *node, unsigned int check_id,
  * alone skips the APM/PMIC preparation, and a held key at that point keeps
  * the PMIC from powering on again with a long key press.
  */
-#define M20_PMU_PS_HOLD_CONTROL	0x330c
-#define M20_PS_HOLD_DATA	BIT(8)
-#define M20_PMU_INFORM2		0x808
-#define M20_PMU_SWRESET		0x400
-#define M20_SEC_POWER_OFF	0
+#define M20_PMU_PS_HOLD_CONTROL		0x330c
+#define M20_PS_HOLD_DATA		BIT(8)
+#define M20_PMU_INFORM2			0x808
+#define M20_PMU_SYSIP_DAT0		0x810
+#define M20_PMU_SWRESET			0x400
+#define M20_SEC_POWER_OFF		0
+
+#define M20_PMU_RESET_SEQ_CFG		0x0500
+#define M20_PMU_ATLAS_CPU0_RESET	0x200c
+#define M20_PMU_ATLAS_NONCPU_RESET	0x240c
+#define M20_PMU_ATLAS_DBG_RESET		0x244c
+#define M20_PMU_CPU_OFFSET		0x80
+
+#define M20_DFD_EDPCSR_DUMP_EN		BIT(0)
+#define M20_DFD_CLEAR_L2RSTDISABLE	GENMASK(7, 2)
+#define M20_DFD_DISABLE_RESET		(BIT(12) | BIT(9) | BIT(8))
+#define M20_DFD_MNGS_DBG_RESET		(BIT(25) | BIT(18))
+#define M20_DFD_NONCPU_RESET		(BIT(31) | BIT(16))
 
 static struct regmap *m20_pmu;
 static struct device_node *m20_powerkey_np;
 static void (*m20_orig_power_off)(void);
+static u32 m20_mngs_cpu_cnt;
+static bool m20_has_mongoose;
+
+static bool m20_is_special_reboot_cmd(const char *cmd)
+{
+	static const char * const special[] = {
+		"bootloader", "download", "recovery", "fastboot", "charge"
+	};
+	int i;
+
+	if (!cmd)
+		return false;
+
+	for (i = 0; i < ARRAY_SIZE(special); i++) {
+		if (!strcmp(cmd, special[i]))
+			return true;
+	}
+	return false;
+}
+
+/* Match 4.4 exynos-reboot/sec_reboot: clear DFD/MNGS reset blocks and flush caches before SWRESET. */
+static void m20_prepare_swreset(bool stop_acpm, const char *cmd)
+{
+	u32 reg_val = 0, i;
+
+	if (stop_acpm)
+		exynos_acpm_reboot();
+
+	if (!IS_ERR_OR_NULL(m20_pmu)) {
+		if (!m20_is_special_reboot_cmd(cmd))
+			regmap_write(m20_pmu, M20_PMU_SYSIP_DAT0, 0);
+
+		if (!regmap_read(m20_pmu, M20_PMU_RESET_SEQ_CFG, &reg_val)) {
+			pr_emerg("[ACPM] reset_seq_cfg=%#x\n", reg_val);
+			if (reg_val & M20_DFD_EDPCSR_DUMP_EN) {
+				for (i = 0; i < m20_mngs_cpu_cnt; i++)
+					regmap_update_bits(m20_pmu,
+							   M20_PMU_ATLAS_CPU0_RESET + (i * M20_PMU_CPU_OFFSET),
+							   M20_DFD_DISABLE_RESET, 0);
+				if (m20_has_mongoose)
+					regmap_update_bits(m20_pmu, M20_PMU_ATLAS_DBG_RESET,
+							   M20_DFD_MNGS_DBG_RESET, 0);
+				regmap_update_bits(m20_pmu, M20_PMU_ATLAS_NONCPU_RESET,
+						   M20_DFD_NONCPU_RESET, 0);
+			}
+			if (reg_val)
+				regmap_write(m20_pmu, M20_PMU_RESET_SEQ_CFG,
+					     (reg_val & M20_DFD_EDPCSR_DUMP_EN) |
+					     M20_DFD_CLEAR_L2RSTDISABLE);
+		}
+	}
+
+	exynos_flush_cache_all();
+}
 
 /* A charger/USB supply is online: stock reboots into LP charging instead. */
 static bool m20_charger_online(void)
@@ -550,7 +628,7 @@ static void exynos7885_acpm_power_off(void)
 		 * reset make the bootloader enter LP charging.
 		 */
 		regmap_write(m20_pmu, M20_PMU_INFORM2, M20_SEC_POWER_OFF);
-		exynos_acpm_reboot();
+		m20_prepare_swreset(true, NULL);
 		regmap_update_bits(m20_pmu, M20_PMU_SWRESET, BIT(0), BIT(0));
 		mdelay(1000);
 	}
@@ -573,15 +651,48 @@ static void exynos7885_acpm_power_off(void)
 		cpu_relax();
 }
 
+static int exynos7885_acpm_restart_handler(struct notifier_block *nb,
+					   unsigned long mode, void *cmd)
+{
+	m20_prepare_swreset(exynos_acpm != NULL, cmd);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block exynos7885_acpm_restart_nb = {
+	.notifier_call = exynos7885_acpm_restart_handler,
+	.priority = 200,
+};
+
 static void acpm_poweroff_init(struct device *dev)
 {
 	struct device_node *np;
+	struct device_node *cn = NULL;
+	u32 seq_cfg = 0;
+	int ret;
 
 	m20_pmu = syscon_regmap_lookup_by_compatible("samsung,exynos7885-pmu");
+
+	ret = register_restart_handler(&exynos7885_acpm_restart_nb);
+	if (ret)
+		dev_warn(dev, "failed to register ACPM restart handler: %d\n", ret);
+
 	if (IS_ERR(m20_pmu)) {
 		dev_warn(dev, "no PMU regmap, power off stays on PSCI\n");
 		return;
 	}
+
+	while ((cn = of_find_node_by_type(cn, "cpu"))) {
+		if (of_device_is_compatible(cn, "arm,mongoose")) {
+			m20_has_mongoose = true;
+			m20_mngs_cpu_cnt++;
+		} else if (of_device_is_compatible(cn, "arm,cortex-a73")) {
+			m20_mngs_cpu_cnt++;
+		}
+	}
+
+	if (!regmap_read(m20_pmu, M20_PMU_RESET_SEQ_CFG, &seq_cfg))
+		dev_info(dev, "PMU reset_seq_cfg %#x (mngs_cpus=%u)\n",
+			 seq_cfg, m20_mngs_cpu_cnt);
 	for_each_compatible_node(np, NULL, "gpio-keys") {
 		struct device_node *key;
 

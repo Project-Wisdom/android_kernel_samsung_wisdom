@@ -1719,10 +1719,14 @@ static ssize_t show_kernel_sysfs_utilization(struct kobject *kobj, struct kobj_a
 	return ret;
 }
 
+extern unsigned long m20_gpu_devfreq_get_cur_khz(void);
+extern ssize_t m20_gpu_devfreq_show_table(char *buf);
+
 static ssize_t show_kernel_sysfs_clock(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
 {
 	ssize_t ret = 0;
 	int clock = 0;
+	unsigned long df_khz;
 	struct exynos_context *platform = (struct exynos_context *)pkbdev->platform_context;
 
 	if (!platform)
@@ -1744,6 +1748,10 @@ static ssize_t show_kernel_sysfs_clock(struct kobject *kobj, struct kobj_attribu
 	}
 #endif
 
+	df_khz = m20_gpu_devfreq_get_cur_khz();
+	if (df_khz)
+		clock = (int)df_khz;
+
 	ret += snprintf(buf+ret, PAGE_SIZE-ret, "%d", clock);
 
 	if (ret < PAGE_SIZE - 1) {
@@ -1761,12 +1769,21 @@ static ssize_t show_kernel_sysfs_freq_table(struct kobject *kobj, struct kobj_at
 {
 	ssize_t ret = 0;
 	int i = 0;
+	int min_lvl, max_lvl;
 	struct exynos_context *platform = (struct exynos_context *)pkbdev->platform_context;
 
 	if (!platform)
 		return -ENODEV;
 
-	for (i = gpu_dvfs_get_level(platform->gpu_min_clock); i >= gpu_dvfs_get_level(platform->gpu_max_clock); i--) {
+	if (!platform->table)
+		return m20_gpu_devfreq_show_table(buf);
+
+	min_lvl = gpu_dvfs_get_level(platform->gpu_min_clock);
+	max_lvl = gpu_dvfs_get_level(platform->gpu_max_clock);
+	if (min_lvl < 0 || max_lvl < 0 || min_lvl < max_lvl)
+		return m20_gpu_devfreq_show_table(buf);
+
+	for (i = min_lvl; i >= max_lvl; i--) {
 		ret += snprintf(buf+ret, PAGE_SIZE-ret, "%d ", platform->table[i].clock);
 	}
 

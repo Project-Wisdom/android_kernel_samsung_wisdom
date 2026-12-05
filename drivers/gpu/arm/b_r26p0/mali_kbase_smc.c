@@ -52,9 +52,18 @@ static noinline u64 invoke_smc_fid(u64 function_id,
 			__asmeq("%1", "x1")
 			__asmeq("%2", "x2")
 			__asmeq("%3", "x3")
+#ifdef CONFIG_SHADOW_CALL_STACK
+			"str x18, [sp, #-16]!\n\t"
+#endif
+			"dsb sy\n\t"
 			"smc    #0\n"
-			: "+r" (x0)
-			: "r" (x1), "r" (x2), "r" (x3));
+#ifdef CONFIG_SHADOW_CALL_STACK
+			"\tldr x18, [sp], #16\n"
+#endif
+			: "+r" (x0), "+r" (x1), "+r" (x2), "+r" (x3)
+			:
+			: "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+			  "x12", "x13", "x14", "x15", "x16", "x17", "memory");
 
 	return x0;
 }

@@ -32,7 +32,7 @@
 /* 4.4 gpu_dvfs_table: GPU kHz -> MIF floor kHz */
 static const struct { unsigned int gpu, mif; } m20_g3d_mif[] = {
 	{ 1001000, 1794000 },
-	{  845000, 1352000 },
+	{  845000, 1794000 },
 	{  545000,  676000 },
 	{  450000,  546000 },
 	{       0,  420000 },
@@ -48,7 +48,7 @@ static struct thermal_cooling_device *m20_cdev;
 static struct kbasep_pm_metrics m20_last;
 static unsigned long m20_cur_khz;
 static struct devfreq_simple_ondemand_data m20_ondemand = {
-	.upthreshold = 70,
+	.upthreshold = 50,
 	.downdifferential = 15,
 };
 
@@ -110,7 +110,7 @@ static int m20_gpu_cur_freq(struct device *dev, unsigned long *freq)
 }
 
 static struct devfreq_dev_profile m20_gpu_profile = {
-	.polling_ms	= 50,
+	.polling_ms	= 16,
 	.target		= m20_gpu_target,
 	.get_dev_status	= m20_gpu_status,
 	.get_cur_freq	= m20_gpu_cur_freq,
@@ -180,6 +180,24 @@ static ssize_t dvfs_table_show(struct device *dev,
 	for (i = m20_nopp - 1; i >= 0; i--)
 		n += scnprintf(buf + n, PAGE_SIZE - n, " %u", m20_opp[i]);
 	n += scnprintf(buf + n, PAGE_SIZE - n, "\n");
+	return n;
+}
+
+unsigned long m20_gpu_devfreq_get_cur_khz(void)
+{
+	return m20_cur_khz;
+}
+
+ssize_t m20_gpu_devfreq_show_table(char *buf)
+{
+	ssize_t n = 0;
+	int i;
+
+	if (!m20_nopp)
+		return scnprintf(buf, PAGE_SIZE, "\n");
+	for (i = m20_nopp - 1; i >= 0; i--)
+		n += scnprintf(buf + n, PAGE_SIZE - n, "%u%s",
+			       m20_opp[i], i ? " " : "\n");
 	return n;
 }
 

@@ -324,7 +324,8 @@ void kbase_sync_fence_info_get(struct dma_fence *fence,
 	scnprintf(info->name, sizeof(info->name), "%llu#%u",
 		  fence->context, fence->seqno);
 #else
-	scnprintf(info->name, sizeof(info->name), "%llu#%llu",
+	scnprintf(info->name, sizeof(info->name), "%s:%llu#%llu",
+		  fence->ops->get_timeline_name(fence),
 		  fence->context, fence->seqno);
 #endif
 }

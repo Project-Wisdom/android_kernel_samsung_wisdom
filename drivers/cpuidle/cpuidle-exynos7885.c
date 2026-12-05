@@ -20,6 +20,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/psci.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <asm/cpuidle.h>
 #include <asm/cputype.h>
@@ -147,6 +148,22 @@ static bool __init exynos7885_c2_canary(const struct cpumask *mask)
 	return ok;
 }
 
+static int exynos7885_cpuidle_reboot_notifier(struct notifier_block *nb,
+					    unsigned long event, void *cmd)
+{
+	switch (event) {
+	case SYSTEM_POWER_OFF:
+	case SYS_RESTART:
+		cpuidle_pause();
+		break;
+	}
+	return NOTIFY_OK;
+}
+
+static struct notifier_block exynos7885_cpuidle_reboot_nb = {
+	.notifier_call = exynos7885_cpuidle_reboot_notifier,
+};
+
 static int __init exynos7885_cpuidle_init(void)
 {
 	static struct cpumask masks[ARRAY_SIZE(exynos7885_idle_drivers)];
@@ -211,6 +228,7 @@ static int __init exynos7885_cpuidle_init(void)
 			c2 = false;
 		}
 	}
+	register_reboot_notifier(&exynos7885_cpuidle_reboot_nb);
 	return 0;
 }
 /* After exynos7885-sleep (late_initcall) has run lpm_init. */

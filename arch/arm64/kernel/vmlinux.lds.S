@@ -68,6 +68,25 @@
 
 #include "image.h"
 
+#ifdef CONFIG_VMAP_STACK
+/*
+ * Reserve THREAD_ALIGN bytes of alignment slack after init_thread_union so
+ * __primary_switched() can align SP and init_task.stack to THREAD_ALIGN even
+ * when a bootloader loads the kernel at a non-THREAD_ALIGN physical offset
+ * (e.g. Samsung S-Boot physical KASLR).
+ */
+#undef INIT_TASK_DATA
+#define INIT_TASK_DATA(align)						\
+	. = ALIGN(align);						\
+	__start_init_task = .;						\
+	init_thread_union = .;						\
+	init_stack = .;							\
+	KEEP(*(.data..init_task))					\
+	KEEP(*(.data..init_thread_info))				\
+	. = __start_init_task + THREAD_SIZE + THREAD_ALIGN;		\
+	__end_init_task = .;
+#endif
+
 OUTPUT_ARCH(aarch64)
 ENTRY(_text)
 

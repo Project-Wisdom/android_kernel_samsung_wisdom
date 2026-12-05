@@ -9,7 +9,18 @@
 #include <asm/assembler.h>
 
 	.macro SMCCC instr
+#ifdef CONFIG_SHADOW_CALL_STACK
+	/*
+	 * Legacy EL3/TrustZone monitors may not preserve the platform register
+	 * x18 (scs_sp) across SMC/HVC calls. Keep it safe across the trap.
+	 */
+	str	x18, [sp, #-16]!
+#endif
+	dsb	sy
 	\instr	#0
+#ifdef CONFIG_SHADOW_CALL_STACK
+	ldr	x18, [sp], #16
+#endif
 	ldr	x4, [sp]
 	stp	x0, x1, [x4, #ARM_SMCCC_RES_X0_OFFS]
 	stp	x2, x3, [x4, #ARM_SMCCC_RES_X2_OFFS]

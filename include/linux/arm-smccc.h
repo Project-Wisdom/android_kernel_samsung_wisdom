@@ -249,8 +249,34 @@ asmlinkage void __arm_smccc_hvc(unsigned long a0, unsigned long a1,
 /* SMCCC v1.1 implementation madness follows */
 #ifdef CONFIG_ARM64
 
+#ifdef CONFIG_SHADOW_CALL_STACK
+#define __SMCCC_SAVE_REGS				\
+	"sub sp, sp, #128\n\t"				\
+	"stp x4, x5, [sp, #0]\n\t"			\
+	"stp x6, x7, [sp, #16]\n\t"			\
+	"stp x8, x9, [sp, #32]\n\t"			\
+	"stp x10, x11, [sp, #48]\n\t"			\
+	"stp x12, x13, [sp, #64]\n\t"			\
+	"stp x14, x15, [sp, #80]\n\t"			\
+	"stp x16, x17, [sp, #96]\n\t"			\
+	"str x18, [sp, #112]\n\t"			\
+	"dsb sy\n\t"
+#define __SMCCC_RESTORE_REGS				\
+	"\n\tldr x18, [sp, #112]\n\t"			\
+	"ldp x16, x17, [sp, #96]\n\t"			\
+	"ldp x14, x15, [sp, #80]\n\t"			\
+	"ldp x12, x13, [sp, #64]\n\t"			\
+	"ldp x10, x11, [sp, #48]\n\t"			\
+	"ldp x8, x9, [sp, #32]\n\t"			\
+	"ldp x6, x7, [sp, #16]\n\t"			\
+	"ldp x4, x5, [sp, #0]\n\t"			\
+	"add sp, sp, #128"
+#define SMCCC_SMC_INST	__SMCCC_SAVE_REGS "smc\t#0" __SMCCC_RESTORE_REGS
+#define SMCCC_HVC_INST	__SMCCC_SAVE_REGS "hvc\t#0" __SMCCC_RESTORE_REGS
+#else
 #define SMCCC_SMC_INST	"smc	#0"
 #define SMCCC_HVC_INST	"hvc	#0"
+#endif
 
 #elif defined(CONFIG_ARM)
 #include <asm/opcodes-sec.h>

@@ -416,8 +416,22 @@ SYM_FUNC_END(__create_page_tables)
  */
 SYM_FUNC_START_LOCAL(__primary_switched)
 	adrp	x4, init_thread_union
+#ifdef CONFIG_VMAP_STACK
+	/*
+	 * Bootloaders that load the kernel at a non-THREAD_ALIGN physical
+	 * offset (e.g. Samsung S-Boot physical KASLR) shift init_thread_union
+	 * by the same misalignment, breaking VMAP_STACK's SP & THREAD_SIZE
+	 * overflow check in entry.S. Align SP and init_task.stack up into the
+	 * slack reserved in vmlinux.lds.S.
+	 */
+	add	x4, x4, #(THREAD_ALIGN - PAGE_SIZE)
+	and	x4, x4, #~(THREAD_ALIGN - 1)
+#endif
 	add	sp, x4, #THREAD_SIZE
 	adr_l	x5, init_task
+#ifdef CONFIG_VMAP_STACK
+	str	x4, [x5, #TSK_STACK]
+#endif
 	msr	sp_el0, x5			// Save thread_info
 
 	adr_l	x8, vectors			// load VBAR_EL1 with virtual

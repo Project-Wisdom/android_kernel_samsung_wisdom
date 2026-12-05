@@ -244,3 +244,61 @@ SYM_FUNC_START_PI(__dma_unmap_area)
 	b.ne	__dma_inv_area
 	ret
 SYM_FUNC_END_PI(__dma_unmap_area)
+
+/*
+ *	exynos_flush_cache_all()
+ *
+ *	Flush the local CPU's D-cache hierarchy by set/way and invalidate I+BTB.
+ *	Caller must invoke only on the surviving reboot CPU after smp_send_stop().
+ */
+SYM_FUNC_START(exynos_flush_cache_all)
+	dmb	sy
+	mrs	x0, clidr_el1
+	and	x3, x0, #0x7000000
+	lsr	x3, x3, #23
+	cbz	x3, 4f
+	mov	x10, #0
+1:
+	add	x2, x10, x10, lsr #1
+	lsr	x1, x0, x2
+	and	x1, x1, #7
+	cmp	x1, #2
+	b.lt	3f
+	save_and_disable_irq x9
+	msr	csselr_el1, x10
+	isb
+	mrs	x1, ccsidr_el1
+	restore_irq x9
+	and	x2, x1, #7
+	add	x2, x2, #4
+	mov	x4, #0x3ff
+	and	x4, x4, x1, lsr #3
+	clz	w5, w4
+	mov	x7, #0x7fff
+	and	x7, x7, x1, lsr #13
+2:
+	mov	x9, x4
+5:
+	lsl	x6, x9, x5
+	orr	x11, x10, x6
+	lsl	x6, x7, x2
+	orr	x11, x11, x6
+	dc	cisw, x11
+	subs	x9, x9, #1
+	b.ge	5b
+	subs	x7, x7, #1
+	b.ge	2b
+3:
+	add	x10, x10, #2
+	cmp	x3, x10
+	b.gt	1b
+4:
+	mov	x10, #0
+	msr	csselr_el1, x10
+	dsb	sy
+	isb
+	ic	ialluis
+	dsb	ish
+	isb
+	ret
+SYM_FUNC_END(exynos_flush_cache_all)

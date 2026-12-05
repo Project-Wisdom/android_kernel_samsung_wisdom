@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "Samsung Motor / Vibrator Drivers"
+
+config SEC_VIB
+	bool "SEC DC Vibrator"
+	depends on OF && GPIOLIB
+	default n
+	help
+	  Say Y here to enable support for the Samsung DC Vibrator driver
+	  (exposing /sys/class/timed_output/vibrator/enable for the Samsung
+	  AIDL Vibrator HAL).
+
+endmenu

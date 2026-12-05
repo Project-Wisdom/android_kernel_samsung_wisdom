@@ -200,3 +200,4 @@ obj-y				+= ccic/
 obj-$(CONFIG_VBUS_NOTIFIER)	+= staging/samsung/sec_notifier/
 
 obj-$(CONFIG_SENSORS_FINGERPRINT) += fingerprint/
+obj-$(CONFIG_SEC_VIB)		+= motor/

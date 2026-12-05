@@ -256,3 +256,5 @@ source "drivers/ccic/Kconfig"
 source "drivers/staging/samsung/sec_notifier/Kconfig"
 
 source "drivers/fingerprint/Kconfig"
+
+source "drivers/motor/Kconfig"

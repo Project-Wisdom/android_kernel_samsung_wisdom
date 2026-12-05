@@ -869,4 +869,16 @@ config INPUT_STPMIC1_ONKEY
 	  To compile this driver as a module, choose M here: the
 	  module will be called stpmic1_onkey.
 
+config FLIP_COVER
+	bool "Samsung flip cover Hall IC driver"
+	depends on INPUT
+	help
+	  Say Y here to enable the Samsung Hall IC flip cover driver.
+
+config HALL_NEW_NODE
+	bool "Use dedicated /sys/class/sec/hall_ic sysfs node for Hall IC"
+	depends on FLIP_COVER
+	help
+	  Create /sys/class/sec/hall_ic/hall_detect instead of attaching to sec_key.
+
 endif

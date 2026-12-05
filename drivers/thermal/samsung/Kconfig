@@ -9,3 +9,11 @@ config EXYNOS_THERMAL
 	  the TMU, reports temperature and handles cooling action if defined.
 	  This driver uses the Exynos core thermal APIs and TMU configuration
 	  data from the supported SoCs.
+
+config SEC_ADC_THERMISTOR
+	tristate "Samsung Exynos board ADC thermistor thermal driver"
+	depends on THERMAL && OF && IIO
+	help
+	  Say Y here to expose Samsung board ADC thermistors (such as AP, PA,
+	  and back-cover skin thermistors) connected to the Exynos IIO ADC as
+	  standard Linux thermal zones.

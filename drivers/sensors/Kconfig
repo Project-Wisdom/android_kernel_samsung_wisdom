@@ -29,4 +29,24 @@ config SENSORS_TC3XXK
 	tristate "Coreriver TC3XXK grip sensor"
 	depends on I2C && SENSORS_CORE
 
+config SENSORS_LIS2DS
+	tristate "STMicroelectronics LIS2DS/LIS2DS12 accelerometer core"
+	depends on SYSFS && SENSORS_CORE
+
+config SENSORS_LIS2DS_I2C
+	tristate "STMicroelectronics LIS2DS/LIS2DS12 I2C"
+	depends on I2C && SENSORS_LIS2DS
+
+config SENSORS_VEML3328
+	tristate "Capella VEML3328 RGB light sensor"
+	depends on I2C && SENSORS_CORE
+
+config SENSORS_SX9330
+	tristate "Semtech SX9330 grip sensor"
+	depends on I2C && SENSORS_CORE
+
+config SENSORS_SX9330_WIFI
+	tristate "Semtech SX9330 Wi-Fi grip sensor"
+	depends on I2C && SENSORS_CORE
+
 endif

@@ -24,6 +24,11 @@
 #include <linux/miscdevice.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
+#include <linux/irqdomain.h>
+#include <linux/cpumask.h>
+#include <linux/sched.h>
+#include <linux/of_irq.h>
+#include <linux/platform_device.h>
 #include <linux/kernel_stat.h>
 #include <linux/semaphore.h>
 #include <linux/timer.h>
@@ -113,6 +118,7 @@ name = "zinitix_isp" , addr 0x50*/
 #define DELAY_FOR_SIGNAL_DELAY		30 /*us*/
 #define DELAY_FOR_TRANSCATION		50
 #define DELAY_FOR_POST_TRANSCATION	10
+#define BT532_MAX_DRAIN_FRAMES		8
 
 #define CMD_RESULT_WORD_LEN	10
 
@@ -731,6 +737,14 @@ struct bt532_ts_info {
 
 	u8 ito_test[4];
 	struct sec_tclm_data *tdata;
+	ktime_t irq_time;
+	int parent_irq;
+	int i2c_irq;
+	struct cpumask irq_mask;
+	u8 stuck_low_count;
+	bool last_gesture_event;
+	u16 last_ic_status;
+	u8 debug_poll_cnt;
 };
 /* Dummy touchkey code */
 #define KEY_DUMMY_HOME1	249
@@ -1006,6 +1020,31 @@ static int  bt532_ts_open(struct input_dev *dev);
 static void bt532_ts_close(struct input_dev *dev);
 #endif
 
+static int bt532_clear_and_wait_int(struct bt532_ts_info *info, int attempts)
+{
+	struct i2c_client *client = info->client;
+	int ret = I2C_FAIL;
+	int attempt, wait;
+
+	for (attempt = 0; attempt < attempts; attempt++) {
+		ret = write_cmd(client, BT532_CLEAR_INT_STATUS_CMD);
+		if (ret != I2C_SUCCESS)
+			break;
+		for (wait = 0; wait < 4; wait++) {
+			if (gpio_get_value(info->pdata->gpio_int))
+				goto out;
+			usleep_range(40, 60);
+		}
+	}
+
+out:
+#if ESD_TIMER_INTERVAL
+	info->last_point_ack = ret;
+	info->gpio_after_point_ack = gpio_get_value(info->pdata->gpio_int);
+#endif
+	return ret;
+}
+
 static bool bt532_power_control(struct bt532_ts_info *info, u8 ctl);
 static int bt532_pinctrl_configure(struct bt532_ts_info *info, bool active);
 
@@ -1172,11 +1211,12 @@ static bool ts_get_raw_data(struct bt532_ts_info *info)
 static bool ts_read_coord(struct bt532_ts_info *info)
 {
 	struct i2c_client *client = info->client;
-	int ret;
 	int retry_cnt;
 	u16* u16_point_info;
 	int i;
 	u16 prox_data = 0;
+
+	info->last_gesture_event = false;
 
 	/* zinitix_debug_msg("ts_read_coord+\r\n"); */
 
@@ -1263,6 +1303,7 @@ static bool ts_read_coord(struct bt532_ts_info *info)
 
 		if (zinitix_bit_test(lpm_mode_reg.data, BIT_EVENT_SPAY)) {
 			input_info(true, &client->dev, "Spay Gesture\n");
+			info->last_gesture_event = true;
 
 			info->scrub_id = SPONGE_EVENT_TYPE_SPAY;
 			info->scrub_x = 0;
@@ -1273,6 +1314,7 @@ static bool ts_read_coord(struct bt532_ts_info *info)
 			input_report_key(info->input_dev, KEY_BLACK_UI_GESTURE, 0);
 			input_sync(info->input_dev);
 		} else if (zinitix_bit_test(lpm_mode_reg.data, BIT_EVENT_AOD)) {
+			info->last_gesture_event = true;
 			if (info->aot_enable) {
 				input_report_key(info->input_dev, KEY_WAKEUP, 1);
 				input_sync(info->input_dev);
@@ -1308,6 +1350,7 @@ static bool ts_read_coord(struct bt532_ts_info *info)
 		if (read_data(info->client, ZT75XX_PROXIMITY_DETECT, (u8 *)&prox_data, 2) < 0)
 			input_err(true, &client->dev, "%s: fail to read proximity detect reg\n", __func__);
 
+		info->last_gesture_event = true;
 		input_info(true, &client->dev, "Ear_Detect: value: %d\n", prox_data);
 		input_report_abs(info->input_dev_proximity, ABS_MT_CUSTOM, prox_data);
 		input_sync(info->input_dev_proximity);
@@ -1323,12 +1366,7 @@ out:
 		return false;
 	}
 #endif
-	ret = write_cmd(client, BT532_CLEAR_INT_STATUS_CMD);
-#if ESD_TIMER_INTERVAL
-	info->last_point_ack = ret;
-	info->gpio_after_point_ack = gpio_get_value(info->pdata->gpio_int);
-#endif
-	return ret == I2C_SUCCESS;
+	return true;
 }
 
 #if ESD_TIMER_INTERVAL
@@ -2268,6 +2306,87 @@ static void location_detect(struct bt532_ts_info *info, char *loc, int x, int y)
 		strncat(loc, "N", 1);
 }
 
+static void bt532_find_irqs(struct bt532_ts_info *info)
+{
+	struct irq_data *d = irq_get_irq_data(info->irq);
+	struct device *adev = info->client->adapter->dev.parent;
+
+	info->parent_irq = -1;
+	info->i2c_irq = -1;
+	if (d && d->domain && is_of_node(d->domain->fwnode))
+		info->parent_irq = of_irq_get(to_of_node(d->domain->fwnode),
+					      irqd_to_hwirq(d));
+	if (adev && dev_is_platform(adev))
+		info->i2c_irq = platform_get_irq(to_platform_device(adev), 0);
+	cpumask_clear(&info->irq_mask);
+	cpumask_set_cpu(4, &info->irq_mask);
+	cpumask_set_cpu(5, &info->irq_mask);
+}
+
+static void bt532_place_irqs(struct bt532_ts_info *info)
+{
+	if (info->parent_irq > 0)
+		irq_set_affinity(info->parent_irq, &info->irq_mask);
+	if (info->i2c_irq > 0)
+		irq_set_affinity(info->i2c_irq, &info->irq_mask);
+}
+
+static void bt532_enter_sleep_locked(struct bt532_ts_info *info)
+{
+	int i;
+
+	input_info(true, &info->client->dev,
+		   "%s: write lpm_mode 0x%02x (spay:%d, aod:%d, aot:%d)\n", __func__,
+		   info->lpm_mode,
+		   (info->lpm_mode & (1 << BIT_EVENT_SPAY)) ? 1 : 0,
+		   (info->lpm_mode & (1 << BIT_EVENT_AOD)) ? 1 : 0,
+		   (info->lpm_mode & (1 << BIT_EVENT_AOT)) ? 1 : 0);
+
+	write_cmd(info->client, 0x0A);
+	if (write_reg(info->client, ZT75XX_LPM_MODE_REG, info->lpm_mode) != I2C_SUCCESS)
+		input_info(true, &info->client->dev, "%s, fail lpm mode set\n", __func__);
+
+	if (write_reg(info->client, ZT75XX_CALL_AOT_REG, info->prox_power_off) != I2C_SUCCESS)
+		input_info(true, &info->client->dev, "%s, fail call aot set\n", __func__);
+
+	write_cmd(info->client, BT532_SLEEP_CMD);
+	info->sleep_mode = 1;
+
+	/* clear garbage data */
+	for (i = 0; i < 2; i++) {
+		usleep_range(10 * 1000, 10 * 1000);
+		write_cmd(info->client, BT532_CLEAR_INT_STATUS_CMD);
+	}
+	clear_report_data(info);
+
+	write_cmd(info->client, 0x0B);
+}
+
+static void bt532_recover_controller_locked(struct bt532_ts_info *info)
+{
+	bool was_asleep = info->sleep_mode;
+
+	bt532_power_control(info, POWER_OFF);
+	bt532_power_control(info, POWER_ON_SEQUENCE);
+	clear_report_data(info);
+	if (mini_init_touch(info) && was_asleep &&
+	    info->pdata->support_lpm_mode &&
+	    (info->spay_enable || info->aod_enable || info->aot_enable)) {
+#if ESD_TIMER_INTERVAL
+		esd_timer_stop(info);
+#endif
+		bt532_enter_sleep_locked(info);
+	}
+}
+
+static irqreturn_t bt532_ts_hardirq(int irq, void *data)
+{
+	struct bt532_ts_info *info = data;
+
+	info->irq_time = ktime_get();
+	return IRQ_WAKE_THREAD;
+}
+
 static irqreturn_t bt532_touch_work(int irq, void *data)
 {
 	struct bt532_ts_info* info = (struct bt532_ts_info*)data;
@@ -2283,9 +2402,22 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 #ifdef SUPPORTED_PALM_TOUCH
 	u32	minor_w;
 #endif
-	u16 ic_status = 0;
+	u16 ic_status = info->last_ic_status;
 	char location[7] = "";
 	int ret;
+	int frames = 0;
+	bool had_event = false;
+	bool debug_reg_read = false;
+
+	/*
+	 * Keep the threaded IRQ handler on the same LITTLE cores as the
+	 * parent EINT and i2c-4 IRQs (info->irq_mask) to avoid cross-cluster
+	 * IPIs on every I2C byte transfer without hardcoding dynamic IRQ numbers.
+	 */
+	if (unlikely(!cpumask_empty(&info->irq_mask) &&
+		     !cpumask_equal(current->cpus_ptr, &info->irq_mask) &&
+		     cpumask_intersects(&info->irq_mask, cpu_online_mask)))
+		set_cpus_allowed_ptr(current, &info->irq_mask);
 
 	if((pdata->support_lpm_mode) && (info->spay_enable || info->aod_enable || info->aot_enable)){
 		pm_wakeup_event(info->input_dev->dev.parent, 2000);
@@ -2302,7 +2434,7 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 	}
 
 	if (gpio_get_value(info->pdata->gpio_int)) {
-		input_err(true, &client->dev, "Invalid interrupt\n");
+		zinitix_debug_msg("Invalid interrupt\n");
 
 		return IRQ_HANDLED;
 	}
@@ -2310,6 +2442,7 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 	if (down_trylock(&info->work_lock)) {
 		input_err(true, &client->dev, "%s: Failed to occupy work lock\n", __func__);
 		write_cmd(client, BT532_CLEAR_INT_STATUS_CMD);
+		usleep_range(1000, 1500);
 
 		return IRQ_HANDLED;
 	}
@@ -2320,14 +2453,22 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 	esd_timer_stop(info);
 #endif
 
-	ret = read_data(client, BT532_DEBUG_REG, (u8 *)&ic_status, 2);
-	if (ret >= 0 && zinitix_bit_test(ic_status, DEF_DEVICE_STATUS_WATER_MODE)) {
-		if (!info->wet_mode) {
-			info->wet_count++;
-			info->wet_mode = true;
+	if (info->finger_cnt1 == 0 || (++info->debug_poll_cnt & 0x0f) == 0) {
+		if (info->finger_cnt1 == 0)
+			info->debug_poll_cnt = 0;
+		ret = read_data(client, BT532_DEBUG_REG, (u8 *)&ic_status, 2);
+		if (ret >= 0) {
+			debug_reg_read = true;
+			info->last_ic_status = ic_status;
+			if (zinitix_bit_test(ic_status, DEF_DEVICE_STATUS_WATER_MODE)) {
+				if (!info->wet_mode) {
+					info->wet_count++;
+					info->wet_mode = true;
+				}
+			} else {
+				info->wet_mode = false;
+			}
 		}
-	} else if (ret >= 0) {
-		info->wet_mode = false;
 	}
 
 	if (info->work_state != NOTHING) {
@@ -2335,8 +2476,8 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 		usleep_range(DELAY_FOR_SIGNAL_DELAY, DELAY_FOR_SIGNAL_DELAY);
 
 		if (!gpio_get_value(info->pdata->gpio_int)) {
-			write_cmd(client, BT532_CLEAR_INT_STATUS_CMD);
-			usleep_range(DELAY_FOR_SIGNAL_DELAY, DELAY_FOR_SIGNAL_DELAY);
+			bt532_clear_and_wait_int(info, 1);
+			usleep_range(1000, 1500);
 		}
 
 		goto out;
@@ -2344,79 +2485,259 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 
 	info->work_state = NORMAL;
 
-	if (ts_read_coord(info) == false) { /* maybe desirable reset */
-		input_err(true, &client->dev, "Failed to read info coord (0x%x)\n", ic_status);
-		bt532_power_control(info, POWER_OFF);
-		bt532_power_control(info, POWER_ON_SEQUENCE);
+	do {
+		bool frame_event;
 
-		clear_report_data(info);
-		mini_init_touch(info);
+		reported = false;
+		palm = 0;
+		if (frames > 0)
+			info->irq_time = ktime_get();
 
-		goto out;
-	}
+		if (ts_read_coord(info) == false) { /* maybe desirable reset */
+			input_err(true, &client->dev, "Failed to read info coord (0x%x)\n", ic_status);
+			bt532_recover_controller_locked(info);
+			info->stuck_low_count = 0;
 
-	/* invalid : maybe periodical repeated int. */
-	if (info->touch_info.status == 0x0){
-		goto out;
-	}
+			goto out;
+		}
 
-	reported = false;
-	if(pdata->support_touchkey){
-		if (zinitix_bit_test(info->touch_info.status, BIT_ICON_EVENT)) {
-			if (read_data(info->client, BT532_ICON_STATUS_REG,
-				(u8 *)(&info->icon_event_reg), 2) < 0) {
-				input_err(true, &client->dev, "Failed to read button info\n");
-				write_cmd(client, BT532_CLEAR_INT_STATUS_CMD);
-
+		/* invalid : maybe periodical repeated int. */
+		if (info->touch_info.status == 0x0) {
+			if (bt532_clear_and_wait_int(info, 1) != I2C_SUCCESS) {
+				input_err(true, &client->dev,
+					  "Failed to clear INT on zero status (0x%x)\n", ic_status);
+				bt532_recover_controller_locked(info);
+				info->stuck_low_count = 0;
 				goto out;
 			}
+			break;
+		}
 
-			for (i = 0; i < info->cap_info.button_num; i++) {
-				if (zinitix_bit_test(info->icon_event_reg,
-										(BIT_O_ICON0_DOWN + i))) {
-					info->button[i] = ICON_BUTTON_DOWN;
-					input_report_key(info->input_dev, BUTTON_MAPPING_KEY[i], 1);
-					reported = true;
-#if !defined(CONFIG_SAMSUNG_PRODUCT_SHIP)
-					input_info(true, &client->dev, "Button down = %d\n", i);
-#else
-					input_info(true, &client->dev, "Button down\n");
-#endif
+		frame_event = info->last_gesture_event;
+		input_set_timestamp(info->input_dev, info->irq_time);
+
+		if(pdata->support_touchkey){
+			if (zinitix_bit_test(info->touch_info.status, BIT_ICON_EVENT)) {
+				if (read_data(info->client, BT532_ICON_STATUS_REG,
+					(u8 *)(&info->icon_event_reg), 2) < 0) {
+					input_err(true, &client->dev, "Failed to read button info\n");
+					write_cmd(client, BT532_CLEAR_INT_STATUS_CMD);
+
+					goto out;
 				}
-			}
 
-			for (i = 0; i < info->cap_info.button_num; i++) {
-				if (zinitix_bit_test(info->icon_event_reg,
-										(BIT_O_ICON0_UP + i))) {
-					info->button[i] = ICON_BUTTON_UP;
-					input_report_key(info->input_dev, BUTTON_MAPPING_KEY[i], 0);
-					reported = true;
+				for (i = 0; i < info->cap_info.button_num; i++) {
+					if (zinitix_bit_test(info->icon_event_reg,
+											(BIT_O_ICON0_DOWN + i))) {
+						info->button[i] = ICON_BUTTON_DOWN;
+						input_report_key(info->input_dev, BUTTON_MAPPING_KEY[i], 1);
+						reported = true;
 #if !defined(CONFIG_SAMSUNG_PRODUCT_SHIP)
-					input_info(true, &client->dev, "Button up = %d\n", i);
+						input_info(true, &client->dev, "Button down = %d\n", i);
 #else
-					input_info(true, &client->dev, "Button up\n");
+						input_info(true, &client->dev, "Button down\n");
 #endif
+					}
+				}
+
+				for (i = 0; i < info->cap_info.button_num; i++) {
+					if (zinitix_bit_test(info->icon_event_reg,
+											(BIT_O_ICON0_UP + i))) {
+						info->button[i] = ICON_BUTTON_UP;
+						input_report_key(info->input_dev, BUTTON_MAPPING_KEY[i], 0);
+						reported = true;
+#if !defined(CONFIG_SAMSUNG_PRODUCT_SHIP)
+						input_info(true, &client->dev, "Button up = %d\n", i);
+#else
+						input_info(true, &client->dev, "Button up\n");
+#endif
+					}
 				}
 			}
 		}
-	}
 
-	/* if button press or up event occured... */
-	if (/*reported == true ||*/
-			!zinitix_bit_test(info->touch_info.status, BIT_PT_EXIST)) {
+		/* if button press or up event occured... */
+		if (/*reported == true ||*/
+				!zinitix_bit_test(info->touch_info.status, BIT_PT_EXIST)) {
+			for (i = 0; i < info->cap_info.multi_fingers; i++) {
+				prev_sub_status = info->reported_touch_info.coord[i].sub_status;
+				if (zinitix_bit_test(prev_sub_status, SUB_BIT_EXIST)) {
+					location_detect(info, location, info->touch_info.coord[i].x, info->touch_info.coord[i].y);
+#ifdef TCLM_CONCEPT
+					input_info(true, &client->dev, "Finger [%02d] up %s dX,dY:%d,%d mc=%d (%d) (%x,C%02XT%04X.%4s%s)\n",
+								i, location, info->touch_info.coord[i].x - info->pressed_x[i],
+								info->touch_info.coord[i].y - info->pressed_y[i],
+								info->move_count[i], __LINE__, info->test_result.data[0],
+								info->tdata->nvdata.cal_count, info->tdata->nvdata.tune_fix_ver,
+								info->tdata->tclm_string[info->tdata->nvdata.cal_position].f_name,
+								(info->tdata->tclm_level == TCLM_LEVEL_LOCKDOWN) ? ".L" : " ");
+
+#else
+					input_info(true, &client->dev, "Finger [%02d] up %s dX,dY:%d,%d mc=%d (%d)\n", i, location,
+								info->touch_info.coord[i].x - info->pressed_x[i],
+								info->touch_info.coord[i].y - info->pressed_y[i],
+								info->move_count[i], __LINE__);
+#endif
+					if(info->finger_cnt1 > 0)
+						info->finger_cnt1--;
+					if (info->finger_cnt1 == 0) {
+						input_report_key(info->input_dev, BTN_TOUCH, 0);
+						info->check_multi = 0;
+					}
+					input_mt_slot(info->input_dev, i);
+					input_mt_report_slot_state(info->input_dev,
+												MT_TOOL_FINGER, 0);
+					info->move_count[i] = 0;
+					frame_event = true;
+				}
+			}
+			memset(&info->reported_touch_info, 0x0, sizeof(struct point_info));
+			if (reported)
+				frame_event = true;
+			if (!frame_event) {
+				if (bt532_clear_and_wait_int(info, 1) != I2C_SUCCESS) {
+					input_err(true, &client->dev,
+						  "Failed to clear INT on empty frame (0x%x)\n", ic_status);
+					bt532_recover_controller_locked(info);
+					info->stuck_low_count = 0;
+					goto out;
+				}
+				break;
+			}
+			had_event = true;
+			input_sync(info->input_dev);
+			if (bt532_clear_and_wait_int(info, 1) != I2C_SUCCESS) {
+				input_err(true, &client->dev,
+					  "Failed to clear INT after release sync (0x%x)\n", ic_status);
+				bt532_recover_controller_locked(info);
+				info->stuck_low_count = 0;
+				goto out;
+			}
+
+			if(reported == true) /* for button event */
+				usleep_range(100, 100);
+			continue;
+		}
+
+#ifdef GLOVE_MODE
+		if (debug_reg_read &&
+		    info->glove_touch != zinitix_bit_test(ic_status, BIT_GLOVE_TOUCH)) {
+			info->glove_touch = zinitix_bit_test(ic_status, BIT_GLOVE_TOUCH);
+			input_report_switch(info->input_dev, SW_GLOVE, info->glove_touch);
+		}
+#endif
+
+#ifdef SUPPORTED_PALM_TOUCH
+		if (zinitix_bit_test(info->touch_info.status, BIT_PALM)) {
+			//input_info(true, &client->dev, "Palm report\n");
+			palm = 1;
+		}
+
+		if (zinitix_bit_test(info->touch_info.status, BIT_PALM_REJECT)){
+			//input_info(true, &client->dev, "Palm reject\n");
+			palm = 2;
+		}
+#endif
 		for (i = 0; i < info->cap_info.multi_fingers; i++) {
+			sub_status = info->touch_info.coord[i].sub_status;
 			prev_sub_status = info->reported_touch_info.coord[i].sub_status;
-			if (zinitix_bit_test(prev_sub_status, SUB_BIT_EXIST)) {
+
+			if (zinitix_bit_test(sub_status, SUB_BIT_EXIST)) {
+				x = info->touch_info.coord[i].x;
+				y = info->touch_info.coord[i].y;
+				w = info->touch_info.coord[i].width;
+
+				maxX = info->cap_info.MaxX;
+				maxY = info->cap_info.MaxY;
+
+				if (x > maxX || y > maxY) {
+#if !defined(CONFIG_SAMSUNG_PRODUCT_SHIP)
+					input_err(true, &client->dev,
+								"Invalid coord %d : x=%d, y=%d\n", i, x, y);
+#endif
+					continue;
+				}
+
+				info->touch_info.coord[i].x = x;
+				info->touch_info.coord[i].y = y;
+				z = 1;
+				if (IS_ENABLED(CONFIG_SEC_FACTORY) ||
+				    zinitix_bit_test(sub_status, SUB_BIT_DOWN)) {
+					if (read_data(info->client, BT532_REAL_WIDTH + i, (u8*)&z, 2) < 0)
+						input_info(true, &client->dev, "Failed to read %d's Real width %s\n", i, __func__);
+					z = z & 0x0f;
+					if (z < 1) z = 1;
+				}
+				if (zinitix_bit_test(sub_status, SUB_BIT_DOWN)){
+					info->pressed_x[i] = x; /*for getting coordinates of pressed point*/
+					info->pressed_y[i] = y;
+					location_detect(info, location, x, y);
+#if !defined(CONFIG_SAMSUNG_PRODUCT_SHIP)
+					input_info(true, &client->dev, "Finger [%02d] x = %d, y = %d, z = %d, %s"
+								" w=%d p=%d g=%d fw=0x%02x%02x (0x%x)\n", i, x, y, z, location, w, palm, info->glove_touch,
+								info->cap_info.hw_id, info->cap_info.reg_data_version, ic_status);
+#else
+					input_info(true, &client->dev, "Finger [%02d] z=%d %s w=%d p=%d g=%d fw=0x%02x%02x (0x%x)\n"
+								, i, z, location, w, palm, info->glove_touch, info->cap_info.hw_id, info->cap_info.reg_data_version, ic_status);
+#endif
+					info->finger_cnt1++;
+
+					if ((info->finger_cnt1 > 4) && (info->check_multi == 0)) {
+						info->check_multi = 1;
+						info->multi_count++;
+						input_info(true, &client->dev,"data : pn=%d mc=%d \n", info->finger_cnt1, info->multi_count);
+					}
+				} else if(zinitix_bit_test(sub_status, SUB_BIT_MOVE)) {
+					info->move_count[i]++;
+				}
+				if (w == 0)
+					w = 1;
+
+				input_mt_slot(info->input_dev, i);
+				input_mt_report_slot_state(info->input_dev, MT_TOOL_FINGER, 1);
+
+#ifdef SUPPORTED_PALM_TOUCH
+				if (palm == 0) {
+					if(w >= PALM_REPORT_WIDTH)
+						w = PALM_REPORT_WIDTH - 10;
+					minor_w = w;
+				} else if (palm == 1) {	//palm report
+					w = PALM_REPORT_WIDTH;
+					minor_w = PALM_REPORT_WIDTH/3;
+				} else if (palm == 2){	// palm reject
+					w = PALM_REJECT_WIDTH;
+					minor_w = PALM_REJECT_WIDTH;
+				}
+#endif
+
+				input_report_abs(info->input_dev, ABS_MT_TOUCH_MAJOR, (u32)w);
+#ifdef CONFIG_SEC_FACTORY
+				input_report_abs(info->input_dev, ABS_MT_PRESSURE, (u32)z);
+#endif
+				input_report_abs(info->input_dev, ABS_MT_WIDTH_MAJOR,
+									(u32)((palm == 1)?w-40:w));
+#ifdef SUPPORTED_PALM_TOUCH
+				input_report_abs(info->input_dev,
+					ABS_MT_TOUCH_MINOR, minor_w);
+				input_report_abs(info->input_dev, ABS_MT_PALM, (palm > 0)?1:0);
+#endif
+
+				input_report_abs(info->input_dev, ABS_MT_POSITION_X, x);
+				input_report_abs(info->input_dev, ABS_MT_POSITION_Y, y);
+				input_report_key(info->input_dev, BTN_TOUCH, 1);
+				frame_event = true;
+			} else if (zinitix_bit_test(sub_status, SUB_BIT_UP)||
+				zinitix_bit_test(prev_sub_status, SUB_BIT_EXIST)) {
 				location_detect(info, location, info->touch_info.coord[i].x, info->touch_info.coord[i].y);
 #ifdef TCLM_CONCEPT
 				input_info(true, &client->dev, "Finger [%02d] up %s dX,dY:%d,%d mc=%d (%d) (%x,C%02XT%04X.%4s%s)\n",
-							i, location, info->touch_info.coord[i].x - info->pressed_x[i],
+							i, location,
+							info->touch_info.coord[i].x - info->pressed_x[i],
 							info->touch_info.coord[i].y - info->pressed_y[i],
 							info->move_count[i], __LINE__, info->test_result.data[0],
 							info->tdata->nvdata.cal_count, info->tdata->nvdata.tune_fix_ver,
 							info->tdata->tclm_string[info->tdata->nvdata.cal_position].f_name,
 							(info->tdata->tclm_level == TCLM_LEVEL_LOCKDOWN) ? ".L" : " ");
-
 #else
 				input_info(true, &client->dev, "Finger [%02d] up %s dX,dY:%d,%d mc=%d (%d)\n", i, location,
 							info->touch_info.coord[i].x - info->pressed_x[i],
@@ -2429,163 +2750,72 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 					input_report_key(info->input_dev, BTN_TOUCH, 0);
 					info->check_multi = 0;
 				}
+				memset(&info->touch_info.coord[i], 0x0, sizeof(struct coord));
 				input_mt_slot(info->input_dev, i);
-				input_mt_report_slot_state(info->input_dev,
-											MT_TOOL_FINGER, 0);
+				input_mt_report_slot_state(info->input_dev, MT_TOOL_FINGER, 0);
 				info->move_count[i] = 0;
+				frame_event = true;
+			} else {
+				memset(&info->touch_info.coord[i], 0x0, sizeof(struct coord));
 			}
 		}
-		memset(&info->reported_touch_info, 0x0, sizeof(struct point_info));
-		input_sync(info->input_dev);
-
-		if(reported == true) /* for button event */
-			usleep_range(100, 100);
-		goto out;
-	}
-
-#ifdef GLOVE_MODE
-	if (ret >= 0 &&
-	    info->glove_touch != zinitix_bit_test(ic_status, BIT_GLOVE_TOUCH)) {
-		info->glove_touch = zinitix_bit_test(ic_status, BIT_GLOVE_TOUCH);
-		input_report_switch(info->input_dev, SW_GLOVE, info->glove_touch);
-	}
-#endif
-
-#ifdef SUPPORTED_PALM_TOUCH
-	if (zinitix_bit_test(info->touch_info.status, BIT_PALM)) {
-		//input_info(true, &client->dev, "Palm report\n");
-		palm = 1;
-	}
-
-	if (zinitix_bit_test(info->touch_info.status, BIT_PALM_REJECT)){
-		//input_info(true, &client->dev, "Palm reject\n");
-		palm = 2;
-	}
-#endif
-	for (i = 0; i < info->cap_info.multi_fingers; i++) {
-		sub_status = info->touch_info.coord[i].sub_status;
-		prev_sub_status = info->reported_touch_info.coord[i].sub_status;
-
-		if (zinitix_bit_test(sub_status, SUB_BIT_EXIST)) {
-			x = info->touch_info.coord[i].x;
-			y = info->touch_info.coord[i].y;
-			w = info->touch_info.coord[i].width;
-
-			maxX = info->cap_info.MaxX;
-			maxY = info->cap_info.MaxY;
-
-			if (x > maxX || y > maxY) {
-#if !defined(CONFIG_SAMSUNG_PRODUCT_SHIP)
+		memcpy((char *)&info->reported_touch_info, (char *)&info->touch_info,
+				sizeof(struct point_info));
+		if (reported)
+			frame_event = true;
+		if (!frame_event) {
+			if (bt532_clear_and_wait_int(info, 1) != I2C_SUCCESS) {
 				input_err(true, &client->dev,
-							"Invalid coord %d : x=%d, y=%d\n", i, x, y);
-#endif
-				continue;
+					  "Failed to clear INT on no-op touch frame (0x%x)\n", ic_status);
+				bt532_recover_controller_locked(info);
+				info->stuck_low_count = 0;
+				goto out;
 			}
-
-			info->touch_info.coord[i].x = x;
-			info->touch_info.coord[i].y = y;
-			if (read_data(info->client, BT532_REAL_WIDTH + i, (u8*)&z, 2) < 0)
-				input_info(true, &client->dev, "Failed to read %d's Real width %s\n", i, __func__);
-			z = z & 0x0f;
-			if (z < 1) z = 1;
-			if (zinitix_bit_test(sub_status, SUB_BIT_DOWN)){
-				info->pressed_x[i] = x; /*for getting coordinates of pressed point*/
-				info->pressed_y[i] = y;
-				location_detect(info, location, x, y);
-#if !defined(CONFIG_SAMSUNG_PRODUCT_SHIP)
-				input_info(true, &client->dev, "Finger [%02d] x = %d, y = %d, z = %d, %s"
-							" w=%d p=%d g=%d fw=0x%02x%02x (0x%x)\n", i, x, y, z, location, w, palm, info->glove_touch,
-							info->cap_info.hw_id, info->cap_info.reg_data_version, ic_status);
-#else
-				input_info(true, &client->dev, "Finger [%02d] z=%d %s w=%d p=%d g=%d fw=0x%02x%02x (0x%x)\n"
-							, i, z, location, w, palm, info->glove_touch, info->cap_info.hw_id, info->cap_info.reg_data_version, ic_status);
-#endif
-				info->finger_cnt1++;
-
-				if ((info->finger_cnt1 > 4) && (info->check_multi == 0)) {
-					info->check_multi = 1;
-					info->multi_count++;
-					input_info(true, &client->dev,"data : pn=%d mc=%d \n", info->finger_cnt1, info->multi_count);
-				}
-			} else if(zinitix_bit_test(sub_status, SUB_BIT_MOVE)) {
-				info->move_count[i]++;
-			}
-			if (w == 0)
-				w = 1;
-
-			input_mt_slot(info->input_dev, i);
-			input_mt_report_slot_state(info->input_dev, MT_TOOL_FINGER, 1);
-
-#ifdef SUPPORTED_PALM_TOUCH
-			if (palm == 0) {
-				if(w >= PALM_REPORT_WIDTH)
-					w = PALM_REPORT_WIDTH - 10;
-				minor_w = w;
-			} else if (palm == 1) {	//palm report
-				w = PALM_REPORT_WIDTH;
-				minor_w = PALM_REPORT_WIDTH/3;
-			} else if (palm == 2){	// palm reject
-				w = PALM_REJECT_WIDTH;
-				minor_w = PALM_REJECT_WIDTH;
-			}
-#endif
-
-			input_report_abs(info->input_dev, ABS_MT_TOUCH_MAJOR, (u32)w);
-#ifdef CONFIG_SEC_FACTORY
-			input_report_abs(info->input_dev, ABS_MT_PRESSURE, (u32)z);
-#endif
-			input_report_abs(info->input_dev, ABS_MT_WIDTH_MAJOR,
-								(u32)((palm == 1)?w-40:w));
-#ifdef SUPPORTED_PALM_TOUCH
-			input_report_abs(info->input_dev,
-				ABS_MT_TOUCH_MINOR, minor_w);
-			input_report_abs(info->input_dev, ABS_MT_PALM, (palm > 0)?1:0);
-#endif
-
-			input_report_abs(info->input_dev, ABS_MT_POSITION_X, x);
-			input_report_abs(info->input_dev, ABS_MT_POSITION_Y, y);
-			input_report_key(info->input_dev, BTN_TOUCH, 1);
-		} else if (zinitix_bit_test(sub_status, SUB_BIT_UP)||
-			zinitix_bit_test(prev_sub_status, SUB_BIT_EXIST)) {
-			location_detect(info, location, info->touch_info.coord[i].x, info->touch_info.coord[i].y);
-#ifdef TCLM_CONCEPT
-			input_info(true, &client->dev, "Finger [%02d] up %s dX,dY:%d,%d mc=%d (%d) (%x,C%02XT%04X.%4s%s)\n",
-						i, location,
-						info->touch_info.coord[i].x - info->pressed_x[i],
-						info->touch_info.coord[i].y - info->pressed_y[i],
-						info->move_count[i], __LINE__, info->test_result.data[0],
-						info->tdata->nvdata.cal_count, info->tdata->nvdata.tune_fix_ver,
-						info->tdata->tclm_string[info->tdata->nvdata.cal_position].f_name,
-						(info->tdata->tclm_level == TCLM_LEVEL_LOCKDOWN) ? ".L" : " ");
-#else
-			input_info(true, &client->dev, "Finger [%02d] up %s dX,dY:%d,%d mc=%d (%d)\n", i, location,
-						info->touch_info.coord[i].x - info->pressed_x[i],
-						info->touch_info.coord[i].y - info->pressed_y[i],
-						info->move_count[i], __LINE__);
-#endif
-			if(info->finger_cnt1 > 0)
-				info->finger_cnt1--;
-			if (info->finger_cnt1 == 0) {
-				input_report_key(info->input_dev, BTN_TOUCH, 0);
-				info->check_multi = 0;
-			}
-			memset(&info->touch_info.coord[i], 0x0, sizeof(struct coord));
-			input_mt_slot(info->input_dev, i);
-			input_mt_report_slot_state(info->input_dev, MT_TOOL_FINGER, 0);
-			info->move_count[i] = 0;
-		} else {
-			memset(&info->touch_info.coord[i], 0x0, sizeof(struct coord));
+			break;
 		}
-	}
-	memcpy((char *)&info->reported_touch_info, (char *)&info->touch_info,
-			sizeof(struct point_info));
-	input_sync(info->input_dev);
+		had_event = true;
+		input_sync(info->input_dev);
+		if (bt532_clear_and_wait_int(info, 1) != I2C_SUCCESS) {
+			input_err(true, &client->dev,
+				  "Failed to clear INT after touch sync (0x%x)\n", ic_status);
+			bt532_recover_controller_locked(info);
+			info->stuck_low_count = 0;
+			goto out;
+		}
+	} while (!gpio_get_value(info->pdata->gpio_int) && ++frames < BT532_MAX_DRAIN_FRAMES);
 
 out:
 	if (info->work_state == NORMAL) {
+		bool int_high = gpio_get_value(info->pdata->gpio_int);
+
+		if (!int_high && !had_event) {
+			bt532_clear_and_wait_int(info, 2);
+			int_high = gpio_get_value(info->pdata->gpio_int);
+		}
+
+		if (!int_high && !had_event) {
+			info->stuck_low_count++;
+			dev_warn_ratelimited(&client->dev,
+					     "INT stuck low: ic=0x%x status=0x%x sleep=%d count=%u\n",
+					     ic_status, info->touch_info.status,
+					     info->sleep_mode, info->stuck_low_count);
+			if (info->stuck_low_count >= 4) {
+				bt532_recover_controller_locked(info);
+				if (gpio_get_value(info->pdata->gpio_int)) {
+					info->stuck_low_count = 0;
+				} else {
 #if ESD_TIMER_INTERVAL
-		esd_timer_start(CHECK_ESD_TIMER, info);
+					esd_timer_stop(info);
 #endif
+					msleep(50);
+				}
+			}
+		} else {
+			info->stuck_low_count = 0;
+#if ESD_TIMER_INTERVAL
+			esd_timer_start(CHECK_ESD_TIMER, info);
+#endif
+		}
 		info->work_state = NOTHING;
 	}
 
@@ -2612,6 +2842,7 @@ static int  bt532_ts_open(struct input_dev *dev)
 	input_info(true, &misc_info->client->dev, "%s, %d \n", __func__, __LINE__);
 
 	if((info->pdata->support_lpm_mode)&&(info->sleep_mode)){
+		disable_irq(info->irq);
 		down(&info->work_lock);
 		prev_work_state = info->work_state;
 		info->work_state = SLEEP_MODE_OUT;
@@ -2620,11 +2851,32 @@ static int  bt532_ts_open(struct input_dev *dev)
 		write_cmd(info->client, 0x0A);
 		write_cmd(info->client, BT532_WAKEUP_CMD);
 		info->sleep_mode = 0;
+		info->stuck_low_count = 0;
 
 		bt532_set_optional_mode(info, false);
 		write_cmd(info->client, 0x0B);
+		{
+			u16 fw_ver = 0;
+			int fw_ret = read_data(info->client, BT532_FIRMWARE_VERSION,
+					       (u8 *)&fw_ver, 2);
+			if (!gpio_get_value(info->pdata->gpio_int))
+				bt532_clear_and_wait_int(info, 2);
+			if (fw_ret < 0 ||
+			    (info->cap_info.fw_version &&
+			     fw_ver != info->cap_info.fw_version) ||
+			    !gpio_get_value(info->pdata->gpio_int)) {
+				input_err(true, &info->client->dev,
+					  "%s: unhealthy after LPM wake (fw_ret=%d fw=0x%04x exp=0x%04x int=%d), recovering\n",
+					  __func__, fw_ret, fw_ver,
+					  info->cap_info.fw_version,
+					  gpio_get_value(info->pdata->gpio_int));
+				bt532_recover_controller_locked(info);
+			}
+		}
 		info->work_state = prev_work_state;
 		up(&info->work_lock);
+		enable_irq(info->irq);
+		bt532_place_irqs(info);
 
 #if ESD_TIMER_INTERVAL
 		esd_timer_start(CHECK_ESD_TIMER, info);
@@ -2648,6 +2900,7 @@ static int  bt532_ts_open(struct input_dev *dev)
 		if (mini_init_touch(info) == false)
 			goto fail_late_resume;
 		enable_irq(info->irq);
+		bt532_place_irqs(info);
 		info->work_state = NOTHING;
 
 		if (g_ta_connected)
@@ -2669,8 +2922,8 @@ static int  bt532_ts_open(struct input_dev *dev)
 static void bt532_ts_close(struct input_dev *dev)
 {
 	struct bt532_ts_info *info = misc_info;
-	int i;
 	u8 prev_work_state;
+	bool lpm_close = false;
 
 	if (info == NULL)
 		return;
@@ -2692,6 +2945,8 @@ static void bt532_ts_close(struct input_dev *dev)
 #endif
 
 	if((info->pdata->support_lpm_mode) && (info->spay_enable || info->aod_enable || info->aot_enable)){
+		lpm_close = true;
+		disable_irq(info->irq);
 		down(&info->work_lock);
 		prev_work_state = info->work_state;
 		info->work_state = SLEEP_MODE_IN;
@@ -2700,30 +2955,8 @@ static void bt532_ts_close(struct input_dev *dev)
 #if ESD_TIMER_INTERVAL
 		esd_timer_stop(info);
 #endif
-		input_info(true, &misc_info->client->dev,
-				"%s: write lpm_mode 0x%02x (spay:%d, aod:%d, aot:%d)\n", __func__, info->lpm_mode,
-				(info->lpm_mode & (1 << BIT_EVENT_SPAY)) ? 1 : 0,
-				(info->lpm_mode & (1 << BIT_EVENT_AOD)) ? 1 : 0,
-				(info->lpm_mode & (1 << BIT_EVENT_AOT)) ? 1 : 0);
-
-		write_cmd(info->client, 0x0A);
-		if (write_reg(info->client, ZT75XX_LPM_MODE_REG, info->lpm_mode) != I2C_SUCCESS)
-			input_info(true, &misc_info->client->dev, "%s, fail lpm mode set\n", __func__);
-
-		if (write_reg(info->client, ZT75XX_CALL_AOT_REG, info->prox_power_off) != I2C_SUCCESS)
-			input_info(true, &misc_info->client->dev, "%s, fail call aot set\n", __func__);
-
-		write_cmd(info->client, BT532_SLEEP_CMD);
-		info->sleep_mode = 1;
-
-		/* clear garbage data */
-		for (i = 0; i < 2; i++) {
-			usleep_range(10 * 1000, 10 * 1000);
-			write_cmd(misc_info->client, BT532_CLEAR_INT_STATUS_CMD);
-		}
-		clear_report_data(info);
-
-		write_cmd(info->client, 0x0B);
+		info->stuck_low_count = 0;
+		bt532_enter_sleep_locked(info);
 		info->work_state = prev_work_state;
 		if (device_may_wakeup(&info->client->dev))
 			enable_irq_wake(info->irq);
@@ -2760,6 +2993,8 @@ static void bt532_ts_close(struct input_dev *dev)
 
 	zinitix_debug_msg("bt532_ts_close--\n");
 	up(&info->work_lock);
+	if (lpm_close)
+		enable_irq(info->irq);
 	return;
 }
 #endif	/* CONFIG_INPUT_ENABLED */
@@ -9651,17 +9886,21 @@ static int bt532_ts_probe(struct i2c_client *client,
 		goto error_gpio_irq;
 	}
 
-	/* ret = request_threaded_irq(info->irq, ts_int_handler, bt532_touch_work,*/
+	/* ZT7548 holds INT low until BT532_CLEAR_INT_STATUS_CMD; level-low + ONESHOT
+	 * prevents missed falling edges during rapid swipes/drags (3s ESD stalls).
+	 */
 	cpu_latency_qos_add_request(&info->pm_qos_req,
 			PM_QOS_DEFAULT_VALUE);
-	ret = request_threaded_irq(info->irq, NULL, bt532_touch_work,
-		IRQF_TRIGGER_FALLING | IRQF_ONESHOT , BT532_TS_DEVICE, info);
+	ret = request_threaded_irq(info->irq, bt532_ts_hardirq, bt532_touch_work,
+		IRQF_TRIGGER_LOW | IRQF_ONESHOT, BT532_TS_DEVICE, info);
 
 	if (ret) {
 		input_info(true, &client->dev, "unable to register irq.(%s)\r\n",
 			info->input_dev->name);
 		goto err_request_irq;
 	}
+	bt532_find_irqs(info);
+	bt532_place_irqs(info);
 	input_info(true, &client->dev, "zinitix touch probe.\r\n");
 
 #ifdef CONFIG_TRUSTONIC_TRUSTED_UI
@@ -9892,6 +10131,7 @@ static int bt532_ts_pm_resume(struct device *dev)
 {
 	struct bt532_ts_info *info = dev_get_drvdata(dev);
 
+	bt532_place_irqs(info);
 	complete_all(&info->resume_done);
 
 	return 0;

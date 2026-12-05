@@ -487,6 +487,52 @@ out:
 	return ret;
 }
 
+static int s2m_rtc_stop_alarm_hw(struct s2m_rtc_info *info)
+{
+	u8 data[NR_RTC_CNT_REGS];
+	int ret, i;
+
+	ret = s2m_rtc_update(info, S2M_RTC_READ);
+	if (ret < 0)
+		return ret;
+
+	ret = s2m_bulk_read(info, S2MP_RTC_REG_A0SEC, NR_RTC_CNT_REGS, data);
+	if (ret < 0)
+		return ret;
+
+	for (i = 0; i < NR_RTC_CNT_REGS; i++)
+		data[i] &= ~ALARM_ENABLE_MASK;
+
+	ret = s2m_bulk_write(info, S2MP_RTC_REG_A0SEC, NR_RTC_CNT_REGS, data);
+	if (ret < 0)
+		return ret;
+
+	return s2m_rtc_update(info, S2M_RTC_WRITE_ALARM);
+}
+
+static int s2m_rtc_start_alarm_hw(struct s2m_rtc_info *info)
+{
+	u8 data[NR_RTC_CNT_REGS];
+	int ret, i;
+
+	ret = s2m_rtc_update(info, S2M_RTC_READ);
+	if (ret < 0)
+		return ret;
+
+	ret = s2m_bulk_read(info, S2MP_RTC_REG_A0SEC, NR_RTC_CNT_REGS, data);
+	if (ret < 0)
+		return ret;
+
+	for (i = 0; i < NR_RTC_CNT_REGS; i++)
+		data[i] |= ALARM_ENABLE_MASK;
+
+	ret = s2m_bulk_write(info, S2MP_RTC_REG_A0SEC, NR_RTC_CNT_REGS, data);
+	if (ret < 0)
+		return ret;
+
+	return s2m_rtc_update(info, S2M_RTC_WRITE_ALARM);
+}
+
 static int s2m_rtc_set_alarm_enable(struct s2m_rtc_info *info, bool enabled)
 {
 	if (!info->use_irq)
@@ -519,7 +565,7 @@ static int s2m_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 			data[RTC_SEC], data[RTC_WEEKDAY],
 			data[RTC_HOUR] & HOUR_PM_MASK ? "PM" : "AM");
 
-	if (info->alarm_check) {
+	if (info->alarm_check || !alrm->enabled) {
 		for (i = 0; i < NR_RTC_CNT_REGS; i++)
 			data[i] &= ~ALARM_ENABLE_MASK;
 
@@ -536,20 +582,22 @@ static int s2m_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alrm)
 			goto out;
 	}
 
-	for (i = 0; i < NR_RTC_CNT_REGS; i++)
-		data[i] |= ALARM_ENABLE_MASK;
+	if (alrm->enabled) {
+		for (i = 0; i < NR_RTC_CNT_REGS; i++)
+			data[i] |= ALARM_ENABLE_MASK;
 
-	ret = s2m_bulk_write(info, S2MP_RTC_REG_A0SEC, NR_RTC_CNT_REGS,
-			data);
-	if (ret < 0) {
-		dev_err(info->dev, "%s: fail to write alarm reg(%d)\n",
-			__func__, ret);
-		goto out;
+		ret = s2m_bulk_write(info, S2MP_RTC_REG_A0SEC, NR_RTC_CNT_REGS,
+				data);
+		if (ret < 0) {
+			dev_err(info->dev, "%s: fail to write alarm reg(%d)\n",
+				__func__, ret);
+			goto out;
+		}
+
+		ret = s2m_rtc_update(info, S2M_RTC_WRITE_ALARM);
+		if (ret < 0)
+			goto out;
 	}
-
-	ret = s2m_rtc_update(info, S2M_RTC_WRITE_ALARM);
-	if (ret < 0)
-		goto out;
 
 	if (info->use_alarm_workaround) {
 		ret = s2m_rtc_check_rtc_time(info);
@@ -570,7 +618,17 @@ static int s2m_rtc_alarm_irq_enable(struct device *dev,
 	int ret;
 
 	mutex_lock(&info->lock);
-	ret = s2m_rtc_set_alarm_enable(info, enabled);
+	if (enabled) {
+		ret = s2m_rtc_start_alarm_hw(info);
+		if (ret < 0)
+			goto out;
+		ret = s2m_rtc_set_alarm_enable(info, true);
+	} else {
+		/* Stop hardware comparator before masking IRQ so no stale RTCA0 latches in INT2. */
+		s2m_rtc_stop_alarm_hw(info);
+		ret = s2m_rtc_set_alarm_enable(info, false);
+	}
+out:
 	mutex_unlock(&info->lock);
 	return ret;
 }
@@ -902,6 +960,7 @@ static int s2m_rtc_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "Failed to initialize RTC reg:%d\n", ret);
 		goto err_rtc_init_reg;
 	}
+	s2m_rtc_stop_alarm_hw(info);
 
 	/* enable wtsrm smpl */
 	if (pdata->wtsr_smpl)

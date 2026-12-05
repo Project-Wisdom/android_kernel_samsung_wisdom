@@ -84,7 +84,7 @@ TFA_INTERNAL struct tfa98xx_handle_private handles_local[MAX_HANDLES];
 #define TFA_MTPEX_POS           TFA98XX_KEY2_PROTECTED_MTP0_MTPEX_POS /**/
 
 static enum tfa98xx_error _tfa_stop(tfa98xx_handle_t handle);
-static void tfa_status_read(tfa98xx_handle_t handle);
+static void __maybe_unused tfa_status_read(tfa98xx_handle_t handle);
 
 /*
  * static variables
@@ -6045,7 +6045,7 @@ int set_manager_state(tfa98xx_handle_t handle, int state_nr)
 	return TFA98XX_ERROR_OK;
 }
 
-static void tfa_status_read(tfa98xx_handle_t handle)
+static void __maybe_unused tfa_status_read(tfa98xx_handle_t handle)
 {
 	enum tfa98xx_error err;
 	uint16_t regval;

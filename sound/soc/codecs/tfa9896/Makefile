@@ -1,26 +1,34 @@
 # NXP audio amplifier - TFA9896
 
 TFA_VERSION              =tfa9896
+ifdef CONFIG_SND_SOC_TFA9872
+TFADSP_32BITS            =1
+else
 #TFADSP_32BITS           =0
+TFA_USE_PSTREAM_ONLY     =1
+endif
 #TFADSP_DSP_MSG_APR_PACKET_STRATEGY=0
 TFADSP_DSP_BUFFER_POOL   =1
 #TFA_ACTIVATED_ASYNCHRONOUSLY=0
-TFA_USE_PSTREAM_ONLY     =1
 #TFA_USE_DEVICE_SPECIFIC_CONTROL=0
 #TFA_PROFILE_ON_DEVICE   =0
 #TFA_WRITE_CAL_TO_FILE   =0
 TFA_NO_SND_FORMAT_CHECK  =1
 TFA_SRC_DIR              =sound/soc/codecs/$(TFA_VERSION)
+ifdef CONFIG_SND_SOC_TFA9872
+TFA98XX_FLAGS           := -DUSE_TFA9872
+else
 TFA98XX_FLAGS           := -DUSE_TFA9896
+endif
 
 # cc flags
 #ccflags-y               := -DDEBUG
 #ccflags-y               += -I$(srctree)/$(TFA_SRC_DIR)/inc
 ccflags-y               := -I$(srctree)/$(TFA_SRC_DIR)/inc
 #ccflags-y               += -Werror
-#ifdef TFADSP_32BITS
-#ccflags-y               += -DTFADSP_32BITS
-#endif
+ifdef TFADSP_32BITS
+ccflags-y               += -DTFADSP_32BITS
+endif
 #ifdef TFADSP_DSP_MSG_APR_PACKET_STRATEGY
 #ccflags-y               += -DTFADSP_DSP_MSG_APR_PACKET_STRATEGY
 #endif

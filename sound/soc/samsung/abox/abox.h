@@ -639,6 +639,7 @@ struct abox_data {
 	struct list_head irq_actions;
 	bool enabled;
 	bool vss_mapped;
+	bool cold_boot;
 	enum calliope_state calliope_state;
 	bool failsafe;
 	bool l2c_controlled;

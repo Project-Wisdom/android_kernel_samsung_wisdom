@@ -10,3 +10,7 @@ config SND_SOC_SAMSUNG_ABOX
 config SND_SOC_FM
 	bool "ABOX FM routing controls"
 	depends on SND_SOC_SAMSUNG_ABOX
+
+config SEC_SND_SYNCHRONIZED_IPC
+	bool "Samsung ABOX Synchronized IPC for external SoftDSP"
+	depends on SND_SOC_SAMSUNG_ABOX

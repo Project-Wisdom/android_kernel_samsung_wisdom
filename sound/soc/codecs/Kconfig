@@ -1801,3 +1801,8 @@ config SND_SOC_TFA9896
 	depends on I2C
 	select REGMAP_I2C
 	select CRC32
+
+config SND_SOC_TFA9872
+	bool "Configure TFA98xx driver for NXP TFA9872 with 32-bit SoftDSP"
+	depends on SND_SOC_TFA9896
+	select SEC_SND_SYNCHRONIZED_IPC

@@ -5051,9 +5051,13 @@ static void abox_request_extra_firmware(struct abox_data *data)
 	dev_dbg(dev, "%s\n", __func__);
 
 	for_each_child_of_node(np, child_np) {
-		struct abox_extra_firmware *ext_fw = &data->firmware_extra[i];
+		struct abox_extra_firmware *ext_fw;
 		const char *status;
 
+		if (i >= ARRAY_SIZE(data->firmware_extra))
+			break;
+
+		ext_fw = &data->firmware_extra[i];
 		status = of_get_property(child_np, "status", NULL);
 		if (status && strcmp("okay", status) && strcmp("ok", status))
 			continue;
@@ -5076,12 +5080,12 @@ static void abox_request_extra_firmware(struct abox_data *data)
 		dev_dbg(dev, "%s: name=%s, area=%u, offset=%u\n", __func__,
 				ext_fw->name, ext_fw->area, ext_fw->offset);
 
-		release_firmware(ext_fw->firmware);
-		result = request_firmware(&ext_fw->firmware, ext_fw->name, dev);
-		if (ABOX_IS_ERR_VALUE(result)) {
-			dev_err(dev, "%s: %s request failed\n", __func__,
-					ext_fw->name);
-			continue;
+		if (!ext_fw->firmware) {
+			result = request_firmware(&ext_fw->firmware,
+						  ext_fw->name, dev);
+			if (ABOX_IS_ERR_VALUE(result))
+				dev_err(dev, "%s: %s request failed (%d)\n",
+					__func__, ext_fw->name, result);
 		}
 
 		i++;
@@ -5095,14 +5099,14 @@ static void abox_download_extra_firmware(struct abox_data *data)
 	struct abox_extra_firmware *ext_fw;
 	void __iomem *base;
 	size_t size;
+	int i;
 
 	dev_dbg(dev, "%s\n", __func__);
 
-	for (ext_fw = data->firmware_extra;
-			ext_fw->name && ext_fw->firmware &&
-			ext_fw - data->firmware_extra <
-			ARRAY_SIZE(data->firmware_extra);
-			ext_fw++) {
+	for (i = 0; i < ARRAY_SIZE(data->firmware_extra); i++) {
+		ext_fw = &data->firmware_extra[i];
+		if (!ext_fw->name || !ext_fw->firmware)
+			continue;
 		switch (ext_fw->area) {
 		case 0:
 			base = data->sram_base;
@@ -5333,6 +5337,7 @@ static int abox_enable(struct device *dev)
 	struct abox_data *data = dev_get_drvdata(dev);
 	unsigned int i, value;
 	int result = 0;
+	bool cold;
 
 	dev_info(dev, "%s\n", __func__);
 
@@ -5341,8 +5346,10 @@ static int abox_enable(struct device *dev)
 
 	abox_request_cpu_gear_sync(dev, data, DEFAULT_CPU_GEAR_ID, 3);
 
-	/*dispaud power down success*/
-	if (!readl(data->sfr_base + ABOX_TIMER0_CTRL1)) {
+	/* dispaud power down success, or a cold boot was forced */
+	cold = data->cold_boot || !readl(data->sfr_base + ABOX_TIMER0_CTRL1);
+	data->cold_boot = false;
+	if (cold) {
 		abox_cpu_enable(false);
 		abox_cpu_power(false);
 		writel(0x14B00000, data->sfr_base + ABOX_REMAP_ADDR);
@@ -5390,13 +5397,13 @@ static int abox_enable(struct device *dev)
 	abox_restore_register(data);
 
 	/*dispaud power down success*/
-	if (!readl(data->sfr_base + ABOX_TIMER0_CTRL1))
+	if (cold)
 		abox_gic_init_gic(data->pdev_gic);
 
 	abox_cfg_gpio(dev, "default");
 
 	/*dispaud power down success*/
-	if (!readl(data->sfr_base + ABOX_TIMER0_CTRL1)) {
+	if (cold) {
 		result = abox_download_firmware(pdev);
 		if (ABOX_IS_ERR_VALUE(result)) {
 			if (result != -EAGAIN)
@@ -5406,7 +5413,7 @@ static int abox_enable(struct device *dev)
 	}
 
 	abox_request_dram_on(pdev, dev, true);
-	if (!readl(data->sfr_base + ABOX_TIMER0_CTRL1)) {
+	if (cold) {
 		abox_cpu_power(true);
 		abox_cpu_enable(true);
 		data->calliope_state = CALLIOPE_ENABLING;
@@ -5419,7 +5426,7 @@ static int abox_enable(struct device *dev)
 #endif
 
 	data->enabled = true;
-	if (!readl(data->sfr_base + ABOX_TIMER0_CTRL1)) {
+	if (cold) {
 		abox_wake_lock_timeout(&data->wake_lock, BOOT_DONE_TIMEOUT_MS);
 	} else {
 		abox_cpu_pm_ipc(dev, true);
@@ -5678,6 +5685,19 @@ static int abox_pm_notifier(struct notifier_block *nb,
 	switch (action) {
 	case PM_SUSPEND_PREPARE:
 		pm_runtime_put_sync(&data->pdev->dev);
+		/*
+		 * 4.4 powered DISPAUD off here, so A-Box cold booted on the next
+		 * resume and VSS redid its CP handshake. DISPAUD stays on in 5.10
+		 * sleep, and after a few sleeps the CP voice path (CS calls) goes
+		 * silent. Stop the idle A-Box and force the same cold boot.
+		 */
+		if (pm_runtime_suspended(&data->pdev->dev) &&
+				data->calliope_state != CALLIOPE_DISABLED) {
+			abox_disable(&data->pdev->dev);
+			abox_cpu_enable(false);
+			abox_cpu_power(false);
+			data->cold_boot = true;
+		}
 		break;
 	case PM_POST_SUSPEND:
 		pm_runtime_get_sync(&data->pdev->dev);

@@ -3379,6 +3379,10 @@ int dw_mci_probe(struct dw_mci *host)
 		 "DW MMC controller at irq %d,%d bit host data width,%u deep fifo\n",
 		 host->irq, width, fifo_size);
 
+	if (strstr(dev_name(host->dev), "13500000") ||
+	    strstr(dev_name(host->dev), "13550000"))
+		host->m20_hwacg = true;
+
 	/* We need at least one slot to succeed */
 	ret = dw_mci_init_slot(host);
 	if (ret) {
@@ -3388,10 +3392,6 @@ int dw_mci_probe(struct dw_mci *host)
 
 	/* Now that slots are all setup, we can enable card detect */
 	dw_mci_enable_cd(host);
-
-	if (strstr(dev_name(host->dev), "13500000")) {
-		host->m20_hwacg = true;
-	}
 
 	return 0;
 

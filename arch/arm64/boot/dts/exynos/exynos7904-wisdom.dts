@@ -192,6 +192,8 @@
 			samsung,pin-function = <0x02>;
 			samsung,pin-pud = <0x00>;
 			samsung,pin-drv = <0x02>;
+			samsung,pin-con-pdn = <0x00>;
+			samsung,pin-pud-pdn = <0x00>;
 		};
 
 		sd2_cmd: sd2-cmd {
@@ -199,6 +201,8 @@
 			samsung,pin-function = <0x02>;
 			samsung,pin-pud = <0x03>;
 			samsung,pin-drv = <0x02>;
+			samsung,pin-con-pdn = <0x00>;
+			samsung,pin-pud-pdn = <0x00>;
 		};
 
 		sd2_bus1: sd2-bus-width1 {
@@ -206,6 +210,8 @@
 			samsung,pin-function = <0x02>;
 			samsung,pin-pud = <0x03>;
 			samsung,pin-drv = <0x02>;
+			samsung,pin-con-pdn = <0x00>;
+			samsung,pin-pud-pdn = <0x00>;
 		};
 
 		sd2_bus4: sd2-bus-width4 {
@@ -213,6 +219,8 @@
 			samsung,pin-function = <0x02>;
 			samsung,pin-pud = <0x03>;
 			samsung,pin-drv = <0x02>;
+			samsung,pin-con-pdn = <0x00>;
+			samsung,pin-pud-pdn = <0x00>;
 		};
 	};
 
@@ -821,9 +829,8 @@
 		interrupts = <0x00 0x93 0x04>;
 		#address-cells = <0x01>;
 		#size-cells = <0x00>;
-		clocks = <&clock 0xfa &clock 0x103>;
+		clocks = <&clock 0xfa &clock 0x107>;
 		clock-names = "biu\0ciu";
-		mmc-exynos-smu = <&smu>;
 		status = "disabled";
 		bus-width = <0x04>;
 		fifo-depth = <0x40>;

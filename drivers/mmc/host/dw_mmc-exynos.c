@@ -44,6 +44,7 @@ struct dw_mci_exynos_priv_data {
 	u32				sdr104_timing;
 	u32				hs400_crc_timer;
 	bool				fine_tuned;
+	bool				has_smu;
 	u32				tuned_sample;
 	u32				cur_speed;
 	u32				dqs_delay;
@@ -137,7 +138,7 @@ static int dw_mci_exynos7885_smu(struct dw_mci *host, bool resume)
 	struct arm_smccc_res res;
 	u32 command;
 
-	if (priv->ctrl_type != DW_MCI_TYPE_EXYNOS7885)
+	if (priv->ctrl_type != DW_MCI_TYPE_EXYNOS7885 || !priv->has_smu)
 		return 0;
 
 	arm_smccc_smc(EXYNOS7885_SMC_FMP_SECURITY, 0,
@@ -156,6 +157,32 @@ err:
 	return -EIO;
 }
 
+static void dw_mci_exynos7885_disable_hwacg(struct dw_mci *host, bool verbose)
+{
+	struct dw_mci_exynos_priv_data *priv = host->priv;
+	u32 fcs;
+
+	if (priv->ctrl_type != DW_MCI_TYPE_EXYNOS7885)
+		return;
+
+	/* 4.4 card-init-hwacg-ctrl: firmware leaves FORCE_CLK_STOP[4]
+	 * (MMC_HWACG_CONTROL) set after reset/FSYS power-down, so the CMU
+	 * Q-channel gates the controller clock once it idles and the next
+	 * command times out. Keep it off while active.
+	 */
+	fcs = readl(host->regs + EXYNOS7885_FORCE_CLK_STOP);
+	if (fcs & EXYNOS7885_MMC_HWACG_CONTROL) {
+		writel(fcs & ~EXYNOS7885_MMC_HWACG_CONTROL,
+		       host->regs + EXYNOS7885_FORCE_CLK_STOP);
+		if (verbose)
+			dev_warn(host->dev, "HWACG off (FORCE_CLK_STOP %#x -> %#x)\n",
+				 fcs, readl(host->regs + EXYNOS7885_FORCE_CLK_STOP));
+		else
+			dev_dbg(host->dev, "HWACG off (FORCE_CLK_STOP %#x -> %#x)\n",
+				fcs, readl(host->regs + EXYNOS7885_FORCE_CLK_STOP));
+	}
+}
+
 static int dw_mci_exynos_priv_init(struct dw_mci *host)
 {
 	struct dw_mci_exynos_priv_data *priv = host->priv;
@@ -165,19 +192,7 @@ static int dw_mci_exynos_priv_init(struct dw_mci *host)
 	if (ret)
 		return ret;
 	dw_mci_exynos_config_smu(host);
-
-	/* 4.4 card-init-hwacg-ctrl: firmware leaves FORCE_CLK_STOP[4]
-	 * (MMC_HWACG_CONTROL) set, so the CMU Q-channel gates the controller
-	 * clock once it idles and the next command times out. Keep it off.
-	 */
-	if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS7885) {
-		u32 fcs = readl(host->regs + EXYNOS7885_FORCE_CLK_STOP);
-
-		writel(fcs & ~EXYNOS7885_MMC_HWACG_CONTROL,
-		       host->regs + EXYNOS7885_FORCE_CLK_STOP);
-		dev_warn(host->dev, "HWACG off (FORCE_CLK_STOP %#x -> %#x)\n",
-			 fcs, readl(host->regs + EXYNOS7885_FORCE_CLK_STOP));
-	}
+	dw_mci_exynos7885_disable_hwacg(host, true);
 
 	if (priv->ctrl_type >= DW_MCI_TYPE_EXYNOS5420) {
 		priv->saved_strobe_ctrl = mci_readl(host, HS400_DLINE_CTRL);
@@ -235,6 +250,7 @@ static int dw_mci_exynos_runtime_resume(struct device *dev)
 	if (ret)
 		return ret;
 
+	dw_mci_exynos7885_disable_hwacg(host, false);
 	dw_mci_exynos_config_smu(host);
 	ret = dw_mci_exynos7885_smu(host, true);
 	if (ret)
@@ -411,7 +427,9 @@ static void dw_mci_exynos_set_ios(struct dw_mci *host, struct mmc_ios *ios)
 	if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS7885 && ios->clock) {
 		if (timing < ARRAY_SIZE(exynos7885_cclkin_mhz))
 			wanted = exynos7885_cclkin_mhz[timing] * 1000000;
-		if (timing != MMC_TIMING_MMC_HS200)
+		if (timing != MMC_TIMING_MMC_HS200 &&
+		    timing != MMC_TIMING_UHS_SDR50 &&
+		    timing != MMC_TIMING_UHS_SDR104)
 			priv->fine_tuned = false;
 	}
 
@@ -525,20 +543,23 @@ static int dw_mci_exynos_parse_dt(struct dw_mci *host)
 	}
 
 	if (priv->ctrl_type == DW_MCI_TYPE_EXYNOS7885) {
-		struct device_node *smu;
-		bool valid;
-
 		if (of_property_read_u32(np, "samsung,dw-mshc-ciu-div", &div) ||
 		    div > 7)
 			return -EINVAL;
 
-		/* Retain the vendor reference, but no separate SMU driver is needed. */
-		smu = of_parse_phandle(np, "mmc-exynos-smu", 0);
-		valid = smu && of_device_is_available(smu) &&
-			of_device_is_compatible(smu, "samsung,exynos-smu");
-		of_node_put(smu);
-		if (!valid)
-			return -EINVAL;
+		/* Retain the vendor reference for eMMC; non-SMU slots omit it. */
+		if (of_find_property(np, "mmc-exynos-smu", NULL)) {
+			struct device_node *smu;
+			bool valid;
+
+			smu = of_parse_phandle(np, "mmc-exynos-smu", 0);
+			valid = smu && of_device_is_available(smu) &&
+				of_device_is_compatible(smu, "samsung,exynos-smu");
+			of_node_put(smu);
+			if (!valid)
+				return -EINVAL;
+			priv->has_smu = true;
+		}
 
 		ret = dw_mci_exynos7885_parse_timing(np,
 				"samsung,dw-mshc-sdr-timing", div, &priv->sdr_timing);

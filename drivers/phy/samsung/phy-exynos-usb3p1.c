@@ -652,6 +652,27 @@ void phy_exynos_usb_v3p1_config_host_mode(struct exynos_usbphy_info *info)
 	writel(reg, regs_base + EXYNOS_USBCON_HSP);
 }
 
+void phy_exynos_usb_v3p1_config_device_mode(struct exynos_usbphy_info *info)
+{
+	u32 reg;
+	u32 reg_hsp;
+	void __iomem *regs_base = info->regs_base;
+
+	/* Clear host-mode DP/DM pull-downs and restore device VBUS overrides */
+	reg = readl(regs_base + EXYNOS_USBCON_UTMI);
+	reg_hsp = readl(regs_base + EXYNOS_USBCON_HSP);
+	reg &= ~(UTMI_DP_PULLDOWN | UTMI_DM_PULLDOWN);
+	if (info->not_used_vbus_pad) {
+		reg |= UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID;
+		reg_hsp |= HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT;
+	} else {
+		reg &= ~(UTMI_FORCE_BVALID | UTMI_FORCE_VBUSVALID);
+		reg_hsp &= ~(HSP_VBUSVLDEXTSEL | HSP_VBUSVLDEXT);
+	}
+	writel(reg, regs_base + EXYNOS_USBCON_UTMI);
+	writel(reg_hsp, regs_base + EXYNOS_USBCON_HSP);
+}
+
 void phy_exynos_usb_v3p1_tune(struct exynos_usbphy_info *info)
 {
 	u32 hsp_tune, ssp_tune0, ssp_tune1, cnt;

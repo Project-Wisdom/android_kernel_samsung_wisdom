@@ -1336,7 +1336,9 @@ static void exynos_usbdrd_utmi_set(struct exynos_usbdrd_phy *phy_drd,
  * 5.10 has no phy_tune()/phy_set(). The Samsung dwc3 calls them from its OTG
  * state machine and gadget start: phy_tune(state) selected the host or device
  * HS tuning set and phy_set(SET_DPDM_PULLDOWN) configured the host-mode pull-downs.
- * dwc3 core calls phy_set_mode() at the same points, so it carries both.
+ * dwc3 core calls phy_set_mode() at the same points, so it carries both; on
+ * Host -> Device transitions without a PHY power cycle, device mode must also
+ * clear the host-mode pull-downs and restore the VBUS-valid overrides.
  * (SET_DPPULLUP_* are compiled out in 4.4 as well, and SET_EXTREFCLK_* is the
  * WLBT shared reference clock handshake, which is not ported.)
  */
@@ -1345,14 +1347,23 @@ static int exynos_usbdrd_phy_set_mode(struct phy *phy, enum phy_mode mode,
 {
 	struct phy_usb_instance *inst = phy_get_drvdata(phy);
 	struct exynos_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
+	bool utmi_active = (inst->index != EXYNOS_DRDPHY_UTMI) ||
+			   (phy_drd->utmi_inited && !phy_drd->utmi_quiesced);
 
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
-		inst->phy_cfg->phy_tune(phy_drd, 1);
-		inst->phy_cfg->phy_set(phy_drd, SET_DPDM_PULLDOWN, NULL);
+		if (utmi_active) {
+			inst->phy_cfg->phy_tune(phy_drd, 1);
+			inst->phy_cfg->phy_set(phy_drd, SET_DPDM_PULLDOWN, NULL);
+		}
 		break;
 	case PHY_MODE_USB_DEVICE:
-		inst->phy_cfg->phy_tune(phy_drd, 0);
+		if (utmi_active) {
+			inst->phy_cfg->phy_tune(phy_drd, 0);
+			if (inst->index == EXYNOS_DRDPHY_UTMI)
+				phy_exynos_usb_v3p1_config_device_mode(
+						&phy_drd->usbphy_info);
+		}
 		break;
 	default:
 		return -EINVAL;

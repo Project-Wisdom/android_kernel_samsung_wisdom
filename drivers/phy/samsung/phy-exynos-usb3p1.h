@@ -43,6 +43,7 @@ extern void phy_exynos_usb_v3p1_pipe_ovrd(struct exynos_usbphy_info *info);
 extern void phy_exynos_usb_v3p1_pipe_ready(struct exynos_usbphy_info *info);
 /* Tune */
 extern void phy_exynos_usb_v3p1_config_host_mode(struct exynos_usbphy_info *info);
+extern void phy_exynos_usb_v3p1_config_device_mode(struct exynos_usbphy_info *info);
 extern void phy_exynos_usb_v3p1_tune(struct exynos_usbphy_info *info);
 extern void phy_exynos_usb_v3p1_tune_each(struct exynos_usbphy_info *info,
 				char *para_name, int val);

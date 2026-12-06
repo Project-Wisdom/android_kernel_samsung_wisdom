@@ -96,10 +96,14 @@ static const struct samsung_pin_ctrl exynos7885_ctrl[] __initconst = {
 		.pin_banks = exynos7885_banks2,
 		.nr_banks = ARRAY_SIZE(exynos7885_banks2),
 		.eint_gpio_init = exynos_eint_gpio_init,
+		.suspend = exynos_pinctrl_suspend,
+		.resume = exynos_pinctrl_resume,
 	}, {
 		.pin_banks = exynos7885_banks3,
 		.nr_banks = ARRAY_SIZE(exynos7885_banks3),
 		.eint_gpio_init = exynos_eint_gpio_init,
+		.suspend = exynos_pinctrl_suspend,
+		.resume = exynos_pinctrl_resume,
 	},
 };
 

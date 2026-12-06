@@ -30,6 +30,7 @@
 #include <linux/regulator/consumer.h>
 #include <linux/of_gpio.h>
 #include <linux/sec_sysfs.h>
+#include <linux/input/zinitix_pen_notify.h>
 #include <linux/usb/manager/usb_typec_manager_notifier.h>
 #ifdef CONFIG_FB
 #include <linux/fb.h>
@@ -78,6 +79,7 @@ void forced_release(struct wacom_i2c *wac_i2c)
 	wac_i2c->side_pressed = 0;
 	wac_i2c->mcount = 0;
 	wac_i2c->virtual_tracking = EPEN_POS_NONE;
+	zinitix_notify_pen_hover(false);
 	/*wac_i2c->pen_pdct = PDCT_NOSIGNAL; */
 }
 
@@ -967,6 +969,7 @@ int wacom_i2c_coord(struct wacom_i2c *wac_i2c)
 			}
 
 			wac_i2c->pen_prox = 1;
+			zinitix_notify_pen_hover(true);
 			wac_i2c->virtual_tracking = EPEN_POS_VIEW;
 
 			if (wac_i2c->dex_mode & DEX_MODE_MOUSE) {
@@ -1021,6 +1024,7 @@ int wacom_i2c_coord(struct wacom_i2c *wac_i2c)
 			wac_i2c->pen_pressed = 0;
 			wac_i2c->side_pressed = 0;
 			wac_i2c->virtual_tracking = EPEN_POS_COVER;
+			zinitix_notify_pen_hover(false);
 			return 0;
 		}
 
@@ -1161,6 +1165,9 @@ int wacom_i2c_coord(struct wacom_i2c *wac_i2c)
 			wac_i2c->fullscan_mode = false;
 		}
 
+		if (wac_i2c->pen_prox)
+			zinitix_notify_pen_hover(false);
+
 		wac_i2c->pen_prox = 0;
 		wac_i2c->pen_pressed = 0;
 		wac_i2c->side_pressed = 0;
@@ -1281,26 +1288,28 @@ void wacom_enable_pdct_irq(struct wacom_i2c *wac_i2c, bool enable)
 #endif
 }
 
-static void wacom_enable_irq_wake(struct wacom_i2c *wac_i2c, bool enable)
+void wacom_sync_irq_wake(struct wacom_i2c *wac_i2c, bool enable)
 {
-	if (enable) {
-		if (wac_i2c->irq_wake_depth++ == 0) {
-			enable_irq_wake(wac_i2c->irq);
+	if (!device_may_wakeup(&wac_i2c->client->dev))
+		return;
 
+	mutex_lock(&wac_i2c->irq_lock);
+	if (enable) {
+		if (!wac_i2c->irq_wake_depth) {
+			enable_irq_wake(wac_i2c->irq);
 			if (wac_i2c->pdata->use_garage)
 				enable_irq_wake(wac_i2c->irq_pdct);
+			wac_i2c->irq_wake_depth = 1;
 		}
 	} else {
-		if (wac_i2c->irq_wake_depth == 0) {
-			input_info(true, &wac_i2c->client->dev,
-				   "Unbalanced IRQ wake disable\n");
-		} else if (--wac_i2c->irq_wake_depth == 0) {
+		if (wac_i2c->irq_wake_depth) {
 			disable_irq_wake(wac_i2c->irq);
-
 			if (wac_i2c->pdata->use_garage)
 				disable_irq_wake(wac_i2c->irq_pdct);
+			wac_i2c->irq_wake_depth = 0;
 		}
 	}
+	mutex_unlock(&wac_i2c->irq_lock);
 }
 
 void wacom_wakeup_sequence(struct wacom_i2c *wac_i2c)
@@ -1343,8 +1352,7 @@ void wacom_wakeup_sequence(struct wacom_i2c *wac_i2c)
 	schedule_delayed_work(&wac_i2c->resume_work,
 			      msecs_to_jiffies(EPEN_RESUME_DELAY));
 
-	if (device_may_wakeup(&client->dev))
-		wacom_enable_irq_wake(wac_i2c, false);
+	wacom_sync_irq_wake(wac_i2c, false);
 
 	wac_i2c->screen_on = true;
 
@@ -1442,6 +1450,7 @@ reset:
 	/* release pen, if it is pressed */
 	if (wac_i2c->pen_pressed || wac_i2c->side_pressed || wac_i2c->pen_prox)
 		forced_release(wac_i2c);
+	zinitix_notify_pen_hover(false);
 
 	if (!wac_i2c->pdata->use_virtual_softkey) {
 		if (wac_i2c->soft_key_pressed[0] || wac_i2c->soft_key_pressed[1])
@@ -1451,8 +1460,8 @@ reset:
 	if (wac_i2c->reset_flag && retry--)
 		goto reset;
 
-	if (device_may_wakeup(&client->dev))
-		wacom_enable_irq_wake(wac_i2c, true);
+	wacom_sync_irq_wake(wac_i2c,
+			    wac_i2c->survey_mode != EPEN_SURVEY_MODE_NONE);
 
 	wac_i2c->screen_on = false;
 
@@ -2740,10 +2749,8 @@ static void wacom_i2c_stop(struct wacom_i2c *wac_i2c)
 
 	wacom_enable_irq(wac_i2c, false);
 	wacom_enable_pdct_irq(wac_i2c, false);
-	if (wac_i2c->irq_wake_depth) {
-		wac_i2c->irq_wake_depth = 1;
-		wacom_enable_irq_wake(wac_i2c, false);
-	}
+	zinitix_notify_pen_hover(false);
+	wacom_sync_irq_wake(wac_i2c, false);
 
 	if (wac_i2c->pdata->table_swap) {
 		cancel_delayed_work_sync(&wac_i2c->typec_nb_reg_work);

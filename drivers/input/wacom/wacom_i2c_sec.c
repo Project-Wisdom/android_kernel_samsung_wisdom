@@ -448,6 +448,7 @@ static ssize_t epen_screen_off_memo_enable_store(struct device *dev,
 
 	val = !(!val);
 
+	mutex_lock(&wac_i2c->lock);
 	if (val)
 		wac_i2c->function_set |= EPEN_SETMODE_AOP_OPTION_SCREENOFFMEMO;
 	else
@@ -459,8 +460,12 @@ static ssize_t epen_screen_off_memo_enable_store(struct device *dev,
 		   (wac_i2c->function_set & EPEN_SETMODE_AOP) ? 1 : 0,
 		   wac_i2c->function_set, wac_i2c->function_result);
 
-	if (!wac_i2c->screen_on)
+	if (!wac_i2c->screen_on && !READ_ONCE(wac_i2c->stopping)) {
 		wacom_select_survey_mode(wac_i2c, false);
+		wacom_sync_irq_wake(wac_i2c,
+				    wac_i2c->survey_mode != EPEN_SURVEY_MODE_NONE);
+	}
+	mutex_unlock(&wac_i2c->lock);
 
 	return count;
 }
@@ -489,6 +494,7 @@ static ssize_t epen_aod_enable_store(struct device *dev,
 
 	val = !(!val);
 
+	mutex_lock(&wac_i2c->lock);
 	if (val)
 		wac_i2c->function_set |= EPEN_SETMODE_AOP_OPTION_AOD;
 	else
@@ -500,10 +506,23 @@ static ssize_t epen_aod_enable_store(struct device *dev,
 		   (wac_i2c->function_set & EPEN_SETMODE_AOP) ? 1 : 0,
 		   wac_i2c->function_set, wac_i2c->function_result);
 
-	if (!wac_i2c->screen_on)
+	if (!wac_i2c->screen_on && !READ_ONCE(wac_i2c->stopping)) {
 		wacom_select_survey_mode(wac_i2c, false);
+		wacom_sync_irq_wake(wac_i2c,
+				    wac_i2c->survey_mode != EPEN_SURVEY_MODE_NONE);
+	}
+	mutex_unlock(&wac_i2c->lock);
 
 	return count;
+}
+
+static ssize_t epen_aot_enable_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct wacom_i2c *wac_i2c = dev_get_drvdata(dev);
+
+	return snprintf(buf, PAGE_SIZE, "%d\n",
+			(wac_i2c->function_set & EPEN_SETMODE_AOP_OPTION_AOT) ? 1 : 0);
 }
 
 static ssize_t epen_aot_enable_store(struct device *dev,
@@ -535,6 +554,7 @@ static ssize_t epen_aot_enable_store(struct device *dev,
 
 	val = !(!val);
 
+	mutex_lock(&wac_i2c->lock);
 	if (val)
 		wac_i2c->function_set |= EPEN_SETMODE_AOP_OPTION_AOT;
 	else
@@ -546,8 +566,12 @@ static ssize_t epen_aot_enable_store(struct device *dev,
 		   (wac_i2c->function_set & EPEN_SETMODE_AOP) ? 1 : 0,
 		   wac_i2c->function_set, wac_i2c->function_result);
 
-	if (!wac_i2c->screen_on)
+	if (!wac_i2c->screen_on && !READ_ONCE(wac_i2c->stopping)) {
 		wacom_select_survey_mode(wac_i2c, false);
+		wacom_sync_irq_wake(wac_i2c,
+				    wac_i2c->survey_mode != EPEN_SURVEY_MODE_NONE);
+	}
+	mutex_unlock(&wac_i2c->lock);
 
 	return count;
 }
@@ -623,42 +647,58 @@ static ssize_t epen_keyboard_mode_store(struct device *dev,
 	return count;
 }
 
-/* epen_disable_mode : Use in Secure mode(TUI) and Factory mode
+/* epen_disable_mode : Use in Secure mode(TUI), Factory mode, and Settings
  * 0 : enable wacom
  * 1 : disable wacom
  */
 void epen_disable_mode(struct wacom_i2c *wac_i2c, int mode)
 {
 	struct i2c_client *client = wac_i2c->client;
-	static int depth;
+	bool blocked = !(!mode);
 
-	if (mode) {
-		if (!depth++)
-			goto out;
-	} else {
-		if (!(--depth))
-			goto out;
-
-		if (depth < 0)
-			depth = 0;
+	mutex_lock(&wac_i2c->lock);
+	if (READ_ONCE(wac_i2c->stopping)) {
+		mutex_unlock(&wac_i2c->lock);
+		return;
 	}
 
-	input_info(true, &client->dev, "%s: %d(%d)!\n", __func__, mode, depth);
+	if (wac_i2c->epen_blocked == blocked) {
+		input_info(true, &client->dev, "%s: already %d\n",
+			   __func__, blocked);
+		mutex_unlock(&wac_i2c->lock);
+		return;
+	}
 
-	return;
+	wac_i2c->epen_blocked = blocked;
 
-out:
-	wac_i2c->epen_blocked = mode;
+	if (blocked && (wac_i2c->pen_pressed || wac_i2c->side_pressed ||
+			wac_i2c->pen_prox))
+		forced_release(wac_i2c);
 
 	if (!wac_i2c->power_enable && wac_i2c->epen_blocked) {
-		input_err(true, &wac_i2c->client->dev,
-			  "%s: already power off, return\n", __func__);
+		input_info(true, &client->dev,
+			   "%s: already power off, return\n", __func__);
+		if (!wac_i2c->screen_on)
+			wacom_sync_irq_wake(wac_i2c, false);
+		mutex_unlock(&wac_i2c->lock);
 		return;
 	}
 
 	wacom_select_survey_mode(wac_i2c, wac_i2c->screen_on);
+	if (!wac_i2c->screen_on)
+		wacom_sync_irq_wake(wac_i2c,
+				    wac_i2c->survey_mode != EPEN_SURVEY_MODE_NONE);
+	mutex_unlock(&wac_i2c->lock);
 
-	input_info(true, &client->dev, "%s: %d(%d)!\n", __func__, mode, depth);
+	input_info(true, &client->dev, "%s: %d\n", __func__, blocked);
+}
+
+static ssize_t epen_disable_mode_show(struct device *dev,
+				      struct device_attribute *attr, char *buf)
+{
+	struct wacom_i2c *wac_i2c = dev_get_drvdata(dev);
+
+	return snprintf(buf, PAGE_SIZE, "%d\n", wac_i2c->epen_blocked ? 1 : 0);
 }
 
 static ssize_t epen_disable_mode_store(struct device *dev,
@@ -1055,16 +1095,16 @@ static DEVICE_ATTR(epen_wcharging_mode, (S_IRUGO | S_IWUSR | S_IWGRP),
 		   epen_wcharging_mode_show, epen_wcharging_mode_store);
 static DEVICE_ATTR(keyboard_mode, (S_IWUSR | S_IWGRP),
 		   NULL, epen_keyboard_mode_store);
-static DEVICE_ATTR(epen_disable_mode, (S_IWUSR | S_IWGRP),
-		   NULL, epen_disable_mode_store);
+static DEVICE_ATTR(epen_disable_mode, (S_IRUGO | S_IWUSR | S_IWGRP),
+		   epen_disable_mode_show, epen_disable_mode_store);
 static DEVICE_ATTR(screen_off_memo_enable, (S_IWUSR | S_IWGRP),
 		   NULL, epen_screen_off_memo_enable_store);
 static DEVICE_ATTR(get_epen_pos,
 			S_IRUGO, get_epen_pos_show, NULL);
 static DEVICE_ATTR(aod_enable, (S_IWUSR | S_IWGRP),
 		   NULL, epen_aod_enable_store);
-static DEVICE_ATTR(aot_enable, (S_IWUSR | S_IWGRP),
-		   NULL, epen_aot_enable_store);
+static DEVICE_ATTR(aot_enable, (S_IRUGO | S_IWUSR | S_IWGRP),
+		   epen_aot_enable_show, epen_aot_enable_store);
 static DEVICE_ATTR(dex_enable, (S_IRUGO | S_IWUSR | S_IWGRP),
 		   epen_dex_enable_show, epen_dex_enable_store);
 static DEVICE_ATTR(dex_rate, (S_IRUGO | S_IWUSR | S_IWGRP),

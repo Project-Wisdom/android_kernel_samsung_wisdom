@@ -334,6 +334,7 @@ int wacom_i2c_flash(struct wacom_i2c *);
 
 void wacom_enable_irq(struct wacom_i2c *, bool enable);
 void wacom_enable_pdct_irq(struct wacom_i2c *, bool enable);
+void wacom_sync_irq_wake(struct wacom_i2c *, bool enable);
 
 int wacom_i2c_send(struct wacom_i2c *, const char *buf, int count, bool mode);
 int wacom_i2c_recv(struct wacom_i2c *, char *buf, int count, bool mode);

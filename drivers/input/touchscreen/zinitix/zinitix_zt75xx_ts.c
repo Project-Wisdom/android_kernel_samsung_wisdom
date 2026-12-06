@@ -42,6 +42,7 @@
 
 #include "zinitix_bt532_ts.h"
 #include <linux/input/mt.h>
+#include <linux/input/zinitix_pen_notify.h>
 #include <linux/sec_sysfs.h>
 #include <linux/input/sec_cmd.h>
 #ifdef TCLM_CONCEPT
@@ -745,6 +746,15 @@ struct bt532_ts_info {
 	bool last_gesture_event;
 	u16 last_ic_status;
 	u8 debug_poll_cnt;
+
+	spinlock_t pen_block_lock;
+	struct work_struct pen_clear_work;
+	struct delayed_work pen_unblock_work;
+	bool pen_block_ready;
+	bool pen_touch_block_enable;
+	unsigned int pen_touch_block_ms;
+	bool pen_hover_active;
+	bool pen_touch_blocked;
 };
 /* Dummy touchkey code */
 #define KEY_DUMMY_HOME1	249
@@ -1025,15 +1035,18 @@ static int bt532_clear_and_wait_int(struct bt532_ts_info *info, int attempts)
 	struct i2c_client *client = info->client;
 	int ret = I2C_FAIL;
 	int attempt, wait;
+	int max_wait = info->sleep_mode ? 12 : 4;
+	unsigned long wait_min = info->sleep_mode ? 200 : 40;
+	unsigned long wait_max = info->sleep_mode ? 250 : 60;
 
 	for (attempt = 0; attempt < attempts; attempt++) {
 		ret = write_cmd(client, BT532_CLEAR_INT_STATUS_CMD);
 		if (ret != I2C_SUCCESS)
 			break;
-		for (wait = 0; wait < 4; wait++) {
+		for (wait = 0; wait < max_wait; wait++) {
 			if (gpio_get_value(info->pdata->gpio_int))
 				goto out;
-			usleep_range(40, 60);
+			usleep_range(wait_min, wait_max);
 		}
 	}
 
@@ -2362,20 +2375,104 @@ static void bt532_enter_sleep_locked(struct bt532_ts_info *info)
 	write_cmd(info->client, 0x0B);
 }
 
+static void bt532_pen_clear_work(struct work_struct *work)
+{
+	struct bt532_ts_info *info = container_of(work, struct bt532_ts_info,
+						  pen_clear_work);
+
+	if (READ_ONCE(info->stopping))
+		return;
+
+	down(&info->work_lock);
+	if (!READ_ONCE(info->stopping) && !info->sleep_mode &&
+	    READ_ONCE(info->pen_touch_blocked))
+		clear_report_data(info);
+	up(&info->work_lock);
+}
+
+static void bt532_pen_unblock_work(struct work_struct *work)
+{
+	struct bt532_ts_info *info = container_of(to_delayed_work(work),
+						  struct bt532_ts_info,
+						  pen_unblock_work);
+	unsigned long flags;
+
+	spin_lock_irqsave(&info->pen_block_lock, flags);
+	if (!info->pen_hover_active)
+		WRITE_ONCE(info->pen_touch_blocked, false);
+	spin_unlock_irqrestore(&info->pen_block_lock, flags);
+}
+
+void zinitix_notify_pen_hover(bool active)
+{
+	struct bt532_ts_info *info = READ_ONCE(misc_info);
+	unsigned long flags;
+
+	if (!info || !smp_load_acquire(&info->pen_block_ready) ||
+	    READ_ONCE(info->stopping))
+		return;
+
+	spin_lock_irqsave(&info->pen_block_lock, flags);
+	if (!info->pen_block_ready || READ_ONCE(info->stopping)) {
+		spin_unlock_irqrestore(&info->pen_block_lock, flags);
+		return;
+	}
+	info->pen_hover_active = active;
+	if (active) {
+		cancel_delayed_work(&info->pen_unblock_work);
+		if (info->pen_touch_block_enable) {
+			WRITE_ONCE(info->pen_touch_blocked, true);
+			schedule_work(&info->pen_clear_work);
+		}
+	} else if (info->pen_touch_blocked) {
+		if (info->pen_touch_block_enable && info->pen_touch_block_ms > 0) {
+			mod_delayed_work(system_wq, &info->pen_unblock_work,
+					 msecs_to_jiffies(info->pen_touch_block_ms));
+		} else {
+			cancel_delayed_work(&info->pen_unblock_work);
+			WRITE_ONCE(info->pen_touch_blocked, false);
+		}
+	} else {
+		cancel_delayed_work(&info->pen_unblock_work);
+	}
+	spin_unlock_irqrestore(&info->pen_block_lock, flags);
+}
+EXPORT_SYMBOL_GPL(zinitix_notify_pen_hover);
+
+static void bt532_pen_block_stop(struct bt532_ts_info *info)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&info->pen_block_lock, flags);
+	WRITE_ONCE(info->stopping, true);
+	smp_store_release(&info->pen_block_ready, false);
+	info->pen_hover_active = false;
+	WRITE_ONCE(info->pen_touch_blocked, false);
+	spin_unlock_irqrestore(&info->pen_block_lock, flags);
+
+	cancel_delayed_work_sync(&info->pen_unblock_work);
+	cancel_work_sync(&info->pen_clear_work);
+}
+
 static void bt532_recover_controller_locked(struct bt532_ts_info *info)
 {
-	bool was_asleep = info->sleep_mode;
+	bool was_sleep = info->sleep_mode;
 
+	info->sleep_mode = 0;
 	bt532_power_control(info, POWER_OFF);
 	bt532_power_control(info, POWER_ON_SEQUENCE);
 	clear_report_data(info);
-	if (mini_init_touch(info) && was_asleep &&
-	    info->pdata->support_lpm_mode &&
-	    (info->spay_enable || info->aod_enable || info->aot_enable)) {
+	if (mini_init_touch(info)) {
+		if (was_sleep && info->pdata->support_lpm_mode &&
+		    (info->spay_enable || info->aod_enable || info->aot_enable)) {
 #if ESD_TIMER_INTERVAL
-		esd_timer_stop(info);
+			esd_timer_stop(info);
 #endif
-		bt532_enter_sleep_locked(info);
+			bt532_enter_sleep_locked(info);
+		}
+	} else if (was_sleep) {
+		/* Preserve LPM state so bt532_ts_open() balances wake/IRQ type and retries. */
+		info->sleep_mode = 1;
 	}
 }
 
@@ -2423,12 +2520,10 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 		pm_wakeup_event(info->input_dev->dev.parent, 2000);
 
 		/* waiting for blsp block resuming, if not occurs i2c error */
-		ret = wait_for_completion_interruptible_timeout(&info->resume_done, msecs_to_jiffies(500));
+		ret = wait_for_completion_timeout(&info->resume_done, msecs_to_jiffies(500));
 		if (ret == 0) {
 			input_err(true, &info->client->dev, "%s: LPM: pm resume is not handled\n", __func__);
-			return IRQ_HANDLED;
-		} else if (ret < 0) {
-			input_err(true, &info->client->dev, "%s: LPM: -ERESTARTSYS if interrupted, %d\n", __func__, ret);
+			msleep(20);
 			return IRQ_HANDLED;
 		}
 	}
@@ -2453,7 +2548,8 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 	esd_timer_stop(info);
 #endif
 
-	if (info->finger_cnt1 == 0 || (++info->debug_poll_cnt & 0x0f) == 0) {
+	if (!info->sleep_mode &&
+	    (info->finger_cnt1 == 0 || (++info->debug_poll_cnt & 0x0f) == 0)) {
 		if (info->finger_cnt1 == 0)
 			info->debug_poll_cnt = 0;
 		ret = read_data(client, BT532_DEBUG_REG, (u8 *)&ic_status, 2);
@@ -2511,6 +2607,19 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 				goto out;
 			}
 			break;
+		}
+
+		if (!info->sleep_mode && READ_ONCE(info->pen_touch_blocked)) {
+			clear_report_data(info);
+			had_event = true;
+			if (bt532_clear_and_wait_int(info, 1) != I2C_SUCCESS) {
+				input_err(true, &client->dev,
+					  "Failed to clear INT while pen-blocked (0x%x)\n", ic_status);
+				bt532_recover_controller_locked(info);
+				info->stuck_low_count = 0;
+				goto out;
+			}
+			continue;
 		}
 
 		frame_event = info->last_gesture_event;
@@ -2606,7 +2715,7 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 			}
 			had_event = true;
 			input_sync(info->input_dev);
-			if (bt532_clear_and_wait_int(info, 1) != I2C_SUCCESS) {
+			if (bt532_clear_and_wait_int(info, info->last_gesture_event ? 2 : 1) != I2C_SUCCESS) {
 				input_err(true, &client->dev,
 					  "Failed to clear INT after release sync (0x%x)\n", ic_status);
 				bt532_recover_controller_locked(info);
@@ -2616,6 +2725,8 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 
 			if(reported == true) /* for button event */
 				usleep_range(100, 100);
+			if (info->last_gesture_event)
+				break;
 			continue;
 		}
 
@@ -2694,7 +2805,8 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 					w = 1;
 
 				input_mt_slot(info->input_dev, i);
-				input_mt_report_slot_state(info->input_dev, MT_TOOL_FINGER, 1);
+				input_mt_report_slot_state(info->input_dev,
+					(palm == 2) ? MT_TOOL_PALM : MT_TOOL_FINGER, 1);
 
 #ifdef SUPPORTED_PALM_TOUCH
 				if (palm == 0) {
@@ -2775,13 +2887,15 @@ static irqreturn_t bt532_touch_work(int irq, void *data)
 		}
 		had_event = true;
 		input_sync(info->input_dev);
-		if (bt532_clear_and_wait_int(info, 1) != I2C_SUCCESS) {
+		if (bt532_clear_and_wait_int(info, info->last_gesture_event ? 2 : 1) != I2C_SUCCESS) {
 			input_err(true, &client->dev,
 				  "Failed to clear INT after touch sync (0x%x)\n", ic_status);
 			bt532_recover_controller_locked(info);
 			info->stuck_low_count = 0;
 			goto out;
 		}
+		if (info->last_gesture_event)
+			break;
 	} while (!gpio_get_value(info->pdata->gpio_int) && ++frames < BT532_MAX_DRAIN_FRAMES);
 
 out:
@@ -2794,12 +2908,14 @@ out:
 		}
 
 		if (!int_high && !had_event) {
+			u8 stuck_limit = info->sleep_mode ? 12 : 4;
+
 			info->stuck_low_count++;
 			dev_warn_ratelimited(&client->dev,
 					     "INT stuck low: ic=0x%x status=0x%x sleep=%d count=%u\n",
 					     ic_status, info->touch_info.status,
 					     info->sleep_mode, info->stuck_low_count);
-			if (info->stuck_low_count >= 4) {
+			if (info->stuck_low_count >= stuck_limit) {
 				bt532_recover_controller_locked(info);
 				if (gpio_get_value(info->pdata->gpio_int)) {
 					info->stuck_low_count = 0;
@@ -2873,6 +2989,7 @@ static int  bt532_ts_open(struct input_dev *dev)
 				bt532_recover_controller_locked(info);
 			}
 		}
+		irq_set_irq_type(info->irq, IRQ_TYPE_LEVEL_LOW);
 		info->work_state = prev_work_state;
 		up(&info->work_lock);
 		enable_irq(info->irq);
@@ -2933,6 +3050,17 @@ static void bt532_ts_close(struct input_dev *dev)
 		return;
 	}
 
+	{
+		unsigned long flags;
+
+		spin_lock_irqsave(&info->pen_block_lock, flags);
+		info->pen_hover_active = false;
+		WRITE_ONCE(info->pen_touch_blocked, false);
+		cancel_delayed_work(&info->pen_unblock_work);
+		spin_unlock_irqrestore(&info->pen_block_lock, flags);
+		cancel_work_sync(&info->pen_clear_work);
+	}
+
 	input_info(true, &misc_info->client->dev, "%s, spay:%d aod:%d aot:%d prox:%d\n",
 				__func__, info->spay_enable, info->aod_enable, info->aot_enable, info->prox_power_off);
 
@@ -2957,6 +3085,7 @@ static void bt532_ts_close(struct input_dev *dev)
 #endif
 		info->stuck_low_count = 0;
 		bt532_enter_sleep_locked(info);
+		irq_set_irq_type(info->irq, IRQ_TYPE_EDGE_FALLING);
 		info->work_state = prev_work_state;
 		if (device_may_wakeup(&info->client->dev))
 			enable_irq_wake(info->irq);
@@ -8788,6 +8917,92 @@ static ssize_t ear_detect_enable_store(struct device *dev,
 	return count;
 }
 
+static ssize_t pen_touch_block_enable_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct sec_cmd_data *sec = dev_get_drvdata(dev);
+	struct bt532_ts_info *info = container_of(sec, struct bt532_ts_info, sec);
+
+	return snprintf(buf, PAGE_SIZE, "%d\n",
+			READ_ONCE(info->pen_touch_block_enable) ? 1 : 0);
+}
+
+static ssize_t pen_touch_block_enable_store(struct device *dev,
+		struct device_attribute *attr,
+		const char *buf, size_t count)
+{
+	struct sec_cmd_data *sec = dev_get_drvdata(dev);
+	struct bt532_ts_info *info = container_of(sec, struct bt532_ts_info, sec);
+	unsigned long flags;
+	bool enable;
+	int ret;
+
+	ret = kstrtobool(buf, &enable);
+	if (ret)
+		return ret;
+
+	spin_lock_irqsave(&info->pen_block_lock, flags);
+	if (READ_ONCE(info->stopping)) {
+		spin_unlock_irqrestore(&info->pen_block_lock, flags);
+		return -ENODEV;
+	}
+	WRITE_ONCE(info->pen_touch_block_enable, enable);
+	if (!enable) {
+		WRITE_ONCE(info->pen_touch_blocked, false);
+		cancel_delayed_work(&info->pen_unblock_work);
+	} else if (info->pen_hover_active) {
+		WRITE_ONCE(info->pen_touch_blocked, true);
+		cancel_delayed_work(&info->pen_unblock_work);
+		schedule_work(&info->pen_clear_work);
+	}
+	spin_unlock_irqrestore(&info->pen_block_lock, flags);
+
+	input_info(true, &info->client->dev, "%s: %d\n", __func__, enable ? 1 : 0);
+	return count;
+}
+
+static ssize_t pen_touch_block_ms_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct sec_cmd_data *sec = dev_get_drvdata(dev);
+	struct bt532_ts_info *info = container_of(sec, struct bt532_ts_info, sec);
+
+	return snprintf(buf, PAGE_SIZE, "%u\n",
+			READ_ONCE(info->pen_touch_block_ms));
+}
+
+static ssize_t pen_touch_block_ms_store(struct device *dev,
+		struct device_attribute *attr,
+		const char *buf, size_t count)
+{
+	struct sec_cmd_data *sec = dev_get_drvdata(dev);
+	struct bt532_ts_info *info = container_of(sec, struct bt532_ts_info, sec);
+	unsigned long flags;
+	unsigned int ms;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &ms);
+	if (ret)
+		return ret;
+	if (ms > 2000)
+		return -EINVAL;
+
+	spin_lock_irqsave(&info->pen_block_lock, flags);
+	if (READ_ONCE(info->stopping)) {
+		spin_unlock_irqrestore(&info->pen_block_lock, flags);
+		return -ENODEV;
+	}
+	WRITE_ONCE(info->pen_touch_block_ms, ms);
+	if (ms == 0 && !info->pen_hover_active && info->pen_touch_blocked) {
+		WRITE_ONCE(info->pen_touch_blocked, false);
+		cancel_delayed_work(&info->pen_unblock_work);
+	}
+	spin_unlock_irqrestore(&info->pen_block_lock, flags);
+
+	input_info(true, &info->client->dev, "%s: %u ms\n", __func__, ms);
+	return count;
+}
+
 static DEVICE_ATTR(scrub_pos, S_IRUGO, scrub_position_show, NULL);
 static DEVICE_ATTR(sensitivity_mode, S_IRUGO | S_IWUSR | S_IWGRP, sensitivity_mode_show, sensitivity_mode_store);
 static DEVICE_ATTR(ito_check, S_IRUGO | S_IWUSR | S_IWGRP, read_ito_check_show, clear_wet_mode_store);
@@ -8799,6 +9014,10 @@ static DEVICE_ATTR(ta_mode, S_IWUSR | S_IWGRP, NULL, set_ta_mode_store);
 static DEVICE_ATTR(prox_power_off, S_IRUGO | S_IWUSR | S_IWGRP, prox_power_off_show, prox_power_off_store);
 static DEVICE_ATTR(support_feature, S_IRUGO, read_support_feature, NULL);
 static DEVICE_ATTR(ear_detect_enable, S_IRUGO | S_IWUSR | S_IWGRP, ear_detect_enable_show, ear_detect_enable_store);
+static DEVICE_ATTR(pen_touch_block_enable, S_IRUGO | S_IWUSR | S_IWGRP,
+		pen_touch_block_enable_show, pen_touch_block_enable_store);
+static DEVICE_ATTR(pen_touch_block_ms, S_IRUGO | S_IWUSR | S_IWGRP,
+		pen_touch_block_ms_show, pen_touch_block_ms_store);
 
 static struct attribute *touchscreen_attributes[] = {
 	&dev_attr_scrub_pos.attr,
@@ -8812,6 +9031,8 @@ static struct attribute *touchscreen_attributes[] = {
 	&dev_attr_prox_power_off.attr,
 	&dev_attr_support_feature.attr,
 	&dev_attr_ear_detect_enable.attr,
+	&dev_attr_pen_touch_block_enable.attr,
+	&dev_attr_pen_touch_block_ms.attr,
 	NULL,
 };
 
@@ -9759,7 +9980,12 @@ static int bt532_ts_probe(struct i2c_client *client,
 
 	/* init touch mode */
 	info->touch_mode = TOUCH_POINT_MODE;
-	misc_info = info;
+	spin_lock_init(&info->pen_block_lock);
+	INIT_WORK(&info->pen_clear_work, bt532_pen_clear_work);
+	INIT_DELAYED_WORK(&info->pen_unblock_work, bt532_pen_unblock_work);
+	info->pen_touch_block_enable = true;
+	info->pen_touch_block_ms = 400;
+	WRITE_ONCE(misc_info, info);
 	mutex_init(&info->set_reg_lock);
 
 #if ESD_TIMER_INTERVAL
@@ -9845,6 +10071,15 @@ static int bt532_ts_probe(struct i2c_client *client,
 	input_set_abs_params(info->input_dev, ABS_MT_PALM,
 		0, 1, 0, 0);
 #endif
+	input_set_abs_params(info->input_dev, ABS_MT_TOOL_TYPE,
+		0, MT_TOOL_PALM, 0, 0);
+	/* SM-P205 active panel area: 1200x1920 over ~108x172 mm (~11 units/mm). */
+	input_abs_set_res(info->input_dev, ABS_MT_POSITION_X, 11);
+	input_abs_set_res(info->input_dev, ABS_MT_POSITION_Y, 11);
+	input_abs_set_res(info->input_dev, ABS_MT_TOUCH_MAJOR, 11);
+#ifdef SUPPORTED_PALM_TOUCH
+	input_abs_set_res(info->input_dev, ABS_MT_TOUCH_MINOR, 11);
+#endif
 
 	set_bit(MT_TOOL_FINGER, info->input_dev->keybit);
 	input_mt_init_slots(info->input_dev, MAX_SUPPORTED_FINGER_NUM,
@@ -9873,6 +10108,7 @@ static int bt532_ts_probe(struct i2c_client *client,
 	}
 
 	info->work_state = NOTHING;
+	smp_store_release(&info->pen_block_ready, true);
 
 	init_completion(&info->resume_done);
 	complete_all(&info->resume_done);
@@ -9972,8 +10208,8 @@ err_init_touch:
 err_input_proximity_register_device:
 err_input_register_device:
 err_firmware_check:
+	bt532_pen_block_stop(info);
 #if ESD_TIMER_INTERVAL
-	WRITE_ONCE(info->stopping, true);
 	esd_timer_stop(info);
 	cancel_work_sync(&info->tmr_work);
 	destroy_workqueue(esd_tmr_workqueue);
@@ -9981,8 +10217,8 @@ err_esd_sequence:
 #endif
 err_power_sequence:
 	bt532_power_control(info, POWER_OFF);
-	if (misc_info == info)
-		misc_info = NULL;
+	if (READ_ONCE(misc_info) == info)
+		WRITE_ONCE(misc_info, NULL);
 err_get_pinctrl:
 err_allocate_input_dev_proximity:
 #ifdef TCLM_CONCEPT
@@ -10007,7 +10243,7 @@ static int bt532_ts_remove(struct i2c_client *client)
 	struct bt532_ts_info *info = i2c_get_clientdata(client);
 
 	disable_irq(info->irq);
-	WRITE_ONCE(info->stopping, true);
+	bt532_pen_block_stop(info);
 	cancel_delayed_work_sync(&info->work_read_info);
 
 #ifdef CONFIG_VBUS_NOTIFIER
@@ -10039,7 +10275,7 @@ static int bt532_ts_remove(struct i2c_client *client)
 	bt532_power_control(info, POWER_OFF);
 	free_irq(info->irq, info);
 	cpu_latency_qos_remove_request(&info->pm_qos_req);
-	misc_info = NULL;
+	WRITE_ONCE(misc_info, NULL);
 	up(&info->work_lock);
 
 	return 0;
@@ -10051,7 +10287,7 @@ void bt532_ts_shutdown(struct i2c_client *client)
 
 	input_info(true, &client->dev, "%s++\n",__func__);
 	disable_irq(info->irq);
-	WRITE_ONCE(info->stopping, true);
+	bt532_pen_block_stop(info);
 	cancel_delayed_work_sync(&info->work_read_info);
 #if ESD_TIMER_INTERVAL
 	esd_timer_stop(info);

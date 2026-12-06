@@ -152,12 +152,25 @@ EXPORT_SYMBOL_GPL(cod3035a_write_reg);
 
 static void cod3035x_adc_start(struct cod3035x_priv *cod3035x)
 {
-	cod3035x->jack_adc = iio_channel_get_all(cod3035x->dev);
+	struct iio_channel *jack_adc;
+
+	jack_adc = iio_channel_get_all(cod3035x->dev);
+	if (IS_ERR(jack_adc)) {
+		dev_err(cod3035x->dev, "Failed to get jack ADC channels: %ld\n",
+			PTR_ERR(jack_adc));
+		cod3035x->jack_adc = NULL;
+		return;
+	}
+
+	cod3035x->jack_adc = jack_adc;
 }
 
 static void cod3035x_adc_stop(struct cod3035x_priv *cod3035x)
 {
-	iio_channel_release(cod3035x->jack_adc);
+	if (!IS_ERR_OR_NULL(cod3035x->jack_adc)) {
+		iio_channel_release_all(cod3035x->jack_adc);
+		cod3035x->jack_adc = NULL;
+	}
 }
 
 static int cod3035x_gdet_adc_get_value(struct cod3035x_priv *cod3035x)
@@ -169,6 +182,14 @@ static int cod3035x_gdet_adc_get_value(struct cod3035x_priv *cod3035x)
 	int adc_retry_cnt = 0;
 	int i;
 	struct iio_channel *jack_adc = cod3035x->jack_adc;
+
+	if (IS_ERR_OR_NULL(jack_adc) || !jack_adc[0].indio_dev ||
+	    !jack_adc[1].indio_dev) {
+		dev_err_ratelimited(cod3035x->dev,
+				    "%s: gdet ADC channel unavailable\n",
+				    __func__);
+		return -ENODEV;
+	}
 
 	for (i = 0; i < COD3035X_ADC_SAMPLE_SIZE; i++) {
 		iio_read_channel_raw(&jack_adc[1], &adc_data);
@@ -200,6 +221,13 @@ static int cod3035x_adc_get_value(struct cod3035x_priv *cod3035x)
 	int adc_retry_cnt = 0;
 	int i;
 	struct iio_channel *jack_adc = cod3035x->jack_adc;
+
+	if (IS_ERR_OR_NULL(jack_adc) || !jack_adc[0].indio_dev) {
+		dev_err_ratelimited(cod3035x->dev,
+				    "%s: ear ADC channel unavailable\n",
+				    __func__);
+		return -ENODEV;
+	}
 
 	for (i = 0; i < COD3035X_ADC_SAMPLE_SIZE; i++) {
 		iio_read_channel_raw(&jack_adc[0], &adc_data);
@@ -3245,7 +3273,9 @@ static int cod3035x_finish_chk_more(struct cod3035x_priv *cod3035x)
 			jackdet->gdet_adc_val =
 				cod3035x_adc_get_value(cod3035x);
 
-		if (jackdet->gdet_adc_val < cod3035x->water_threshold_adc_min)
+		if (jackdet->gdet_adc_val < 0)
+			finish_chk = 0;
+		else if (jackdet->gdet_adc_val < cod3035x->water_threshold_adc_min)
 			finish_chk = 1;
 		else if (jackdet->gdet_adc_val >= cod3035x->water_threshold_adc_min &&
 				jackdet->gdet_adc_val < cod3035x->water_threshold_adc_max)
@@ -3315,6 +3345,13 @@ static void cod3035x_gdet_adc_work(struct work_struct *work)
 
 	if (cod3035x->is_suspend)
 		regcache_cache_only(cod3035x->regmap, true);
+
+	if (jackdet->gdet_adc_val < 0) {
+		dev_err_ratelimited(cod3035x->dev,
+				    "%s: gdet adc read failed (%d)\n",
+				    __func__, jackdet->gdet_adc_val);
+		return;
+	}
 
 	if ((jackdet->gdet_adc_val < cod3035x->fake_jack_adc) ||
 			((jackdet->gdet_adc_val >= cod3035x->aux_cable_detect_adc &&
@@ -4002,6 +4039,12 @@ static void cod3035x_buttons_work(struct work_struct *work)
 		/* read GPADC for button */
 		for (i = 0; i < ADC_TRACE_NUM; i++) {
 			adc = cod3035x_adc_get_value(cod3035x);
+			if (adc < 0) {
+				dev_err_ratelimited(cod3035x->dev,
+						    "%s: button adc read failed (%d)\n",
+						    __func__, adc);
+				return;
+			}
 			adc_values[i] = adc;
 			udelay(ADC_READ_DELAY_US);
 		}
@@ -5244,22 +5287,44 @@ struct notifier_block codec_notifier;
 static irqreturn_t cod3035x_shared_irq(int irq, void *arg)
 {
 	static const u8 close_regs[] = { 0x7b, 0x7c, 0x7e, 0x7f, 0x80 };
+	struct cod3035x_priv *cod3035x = arg;
 	u8 source, pending[4], status, param[5];
 	int i, ret;
 
 	ret = exynos_acpm_read_reg(0x00, S2MPU08_PMIC_REG_INTSRC, &source);
-	if (ret || !(source & S2MPU08_IRQSRC_CODEC))
+	if (ret) {
+		dev_err_ratelimited(cod3035x->dev,
+				    "%s: failed to read INTSRC: %d\n",
+				    __func__, ret);
 		return IRQ_NONE;
-	ret = exynos_acpm_bulk_read(0x03, 0x01, ARRAY_SIZE(pending), pending);
-	if (ret)
+	}
+	if (!(source & S2MPU08_IRQSRC_CODEC))
 		return IRQ_NONE;
-	ret = exynos_acpm_read_reg(0x03, 0x09, &status);
-	if (ret)
+	for (i = 0; i < ARRAY_SIZE(pending); i++) {
+		ret = exynos_acpm_read_reg(0x03, COD3035X_01_IRQ1PEND + i,
+					   &pending[i]);
+		if (ret) {
+			dev_err_ratelimited(cod3035x->dev,
+					    "%s: failed to read IRQ%dPEND: %d\n",
+					    __func__, i + 1, ret);
+			return IRQ_NONE;
+		}
+	}
+	ret = exynos_acpm_read_reg(0x03, COD3035X_09_STATUS1, &status);
+	if (ret) {
+		dev_err_ratelimited(cod3035x->dev,
+				    "%s: failed to read STATUS1: %d\n",
+				    __func__, ret);
 		return IRQ_NONE;
+	}
 	for (i = 0; i < ARRAY_SIZE(close_regs); i++) {
 		ret = exynos_acpm_read_reg(0x0f, close_regs[i], &param[i]);
-		if (ret)
+		if (ret) {
+			dev_err_ratelimited(cod3035x->dev,
+					    "%s: failed to read close reg 0x%02x: %d\n",
+					    __func__, close_regs[i], ret);
 			return IRQ_NONE;
+		}
 	}
 	cod3035x_call_notifier(pending[0], pending[1], pending[2], pending[3],
 			status, param[0], param[1], param[2], param[3], param[4]);
